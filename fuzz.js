@@ -326,6 +326,7 @@ class Session {
     this.toFollow = [];
     this.follows = new Map();
     this.toPump = [];
+    this.rePumps = [];
     this.options = [];
     this.broken = new Set();
     this.batchSize = 8;
@@ -761,13 +762,14 @@ class Session {
   async pump(runner) {
     const t0 = Date.now();
     await this.pumpOnce(runner);
-    runner.nextPump = Date.now() + Math.max(this.toPump.length ? 100 : 400, 5 * (Date.now() - t0));
+    runner.nextPump = Date.now() + Math.max(this.toPump.length || this.rePumps.length ? 100 : 400, 5 * (Date.now() - t0));
   }
 
   async pumpOnce(runner) {
-    const e = this.toPump.length ? this.toPump.pop() : this.pick();
-    for (let i = 0; i < 4 && !this.stop; i++) {
-      const p = guided.pickPump(e.bytes, this.rng, this.mut.token());
+    const planned = this.rePumps.pop();
+    const e = planned ? { mode: planned.mode } : this.toPump.length ? this.toPump.pop() : this.pick();
+    for (let i = 0; i < (planned ? 1 : 4) && !this.stop; i++) {
+      const p = planned ? planned.p : guided.pickPump(e.bytes, this.rng, this.mut.token());
       if (!p) continue;
       const list = guided.series(p, this.o.deepLen);
       if (!list.length) continue;
@@ -977,6 +979,18 @@ class Session {
       out.push({ key: `oom|${sig}|${mode}`, cat: 'oom', sig, mode, input: bytes, min: bytes, repro: 'fatal',
         msg: 'V8 stopped the whole process at its heap limit while a worker ran this input; a worker heap limit cannot catch a single allocation this large' });
     }
+    if (out.length > 1) {
+      const cp = require('child_process');
+      const base = this.o.auto ? ['--auto', this.o.auto] : [this.o.target];
+      const dies = (f) => {
+        const r = cp.spawnSync(process.execPath, [...process.execArgv, __filename, ...base, '--repro', `hex:${hex(f.input)}`, '--mode', f.mode],
+          { env: { ...process.env, FUZZ_NO_RELAUNCH: '1' }, encoding: 'utf8', stdio: 'pipe', timeout: 120000 });
+        if (r.error) return false;
+        return r.status === null || r.status > 2 || /^outcome\s+oom/m.test(r.stdout || '');
+      };
+      const guilty = out.filter(dies);
+      if (guilty.length) out.splice(0, out.length, ...guilty);
+    }
     if (!out.length && lives && oom && !kept) out.note = 'the input that did it was not kept; from now on each worker writes down what it runs, so the next one is';
     return out;
   }
@@ -999,6 +1013,12 @@ class Session {
     const auto = dict.fromSource(info.files, 1500);
     for (const t of info.tokens) auto.push(dict.toBytes(t));
     for (const [src] of info.regexes.slice(0, 400)) for (const t of regexgen.generate(src, this.rng, 2)) auto.push(dict.toBytes(t));
+    const texts = this.modes.filter((m) => !m.includes('|') || /\|(str|buf|u8|ab|multi)$/.test(m));
+    const each = info.regexes.slice(0, 200).map(([src]) => regexgen.pumps(src, this.rng).slice(0, 6).flatMap(([head, unit]) => ['!', '', '\n\n'].map((tail) => ({ head: Buffer.from(head), unit: Buffer.from(unit), tail: Buffer.from(tail) }))));
+    for (let k = 0; this.rePumps.length < 600 && each.some((x) => x.length > k); k++) {
+      for (const list of each) if (list[k]) for (const mode of texts) this.rePumps.push({ p: list[k], mode });
+    }
+    this.rePumps.reverse();
     for (const t of info.payloads) user.push(dict.toBytes(t));
     if (o.auto) seeds.splice(0, seeds.length, ...info.seeds.map((x) => item(x, this.modes[0])));
     this.corpus = new Corpus(path.join(o.out, 'corpus'), this.rng);
