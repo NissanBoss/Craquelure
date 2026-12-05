@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 
 const FUZZ = path.join(__dirname, '..', 'fuzz.js');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-'));
@@ -18,18 +18,22 @@ function pkg(name, src) {
   return dir;
 }
 
+let said = '';
 function fuzz(args, out) {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   delete env.FUZZ_NO_RELAUNCH;
-  execFileSync(process.execPath, [FUZZ, ...args, '-j', '2', '--seed', '1', '-o', out], { env, stdio: 'pipe', timeout: 180000 });
+  const r = spawnSync(process.execPath, [FUZZ, ...args, '-j', '2', '--seed', '1', '-o', out], { env, encoding: 'utf8', timeout: 180000 });
+  said = `${r.stdout || ''}${r.stderr || ''}`.slice(-3000);
+  if (r.error) throw r.error;
+  if (r.status !== 0) throw Object.assign(new Error(`exit ${r.status}${r.signal ? ` (${r.signal})` : ''}\n${said}`), { status: r.status });
   const dir = path.join(out, 'findings');
   return fs.existsSync(dir) ? fs.readdirSync(dir).map((d) => d.replace(/-[^-]*$/, '')) : [];
 }
 
 function finds(args, out, cats, seconds = 90) {
   const found = new Set(fuzz([...args, '--time', String(seconds), '--until', cats.join(',')], path.join(base, out)));
-  for (const cat of cats) assert.ok(found.has(cat), `${cat} in ${[...found]}`);
+  for (const cat of cats) assert.ok(found.has(cat), `${cat} in ${[...found]}\n${said}`);
 }
 
 test('every planted bug of the example is found', { timeout: 200000 }, () => {
@@ -375,7 +379,7 @@ test('a worker that takes the whole process down is outlived, and the second one
       return s.split(',').length;
     };`);
   const out = path.join(base, 'boom-out');
-  assert.ok(fuzz(['--auto', dir, '--time', '60'], out).includes('oom'));
+  assert.ok(fuzz(['--auto', dir, '--time', '60'], out).includes('oom'), said);
   const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', fs.readdirSync(path.join(out, 'findings'))[0], 'info.json'), 'utf8'));
   assert.ok(['fatal', 'clean'].includes(info.reproduces), info.reproduces);
   assert.ok(Buffer.from(info.hex, 'hex').subarray(0, 2).equals(Buffer.from('#!')));

@@ -469,3 +469,17 @@ test('declaration files give constructor options, argument lists and words', () 
     for (const w of ['format', 'csv', 'tsv', 'mode', 'fast', 'safe', 'maxDepth']) assert.ok(typed.words(types).includes(w), w);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('a redirect that only lets its own site through stays quiet however its host is spelled', () => {
+  const guards = require('../lib/guards');
+  const g = { cls: 'link to another site', kind: 'value' };
+  const own = (to) => { let u; try { u = new URL(to, 'https://self.invalid/'); } catch (e) { return '/'; } return u.origin === 'https://self.invalid' && to.startsWith('/') ? to : '/'; };
+  const loose = (to) => (to.startsWith('/') && !to.startsWith('//') ? to : '/');
+  const kept = (f, text) => {
+    if (!guards.check(g, text, f(text))) return false;
+    const other = guards.elsewhereAs(g, text, f(text));
+    return other !== false && (other === null || !!guards.check(g, other, f(other)));
+  };
+  for (const t of ['//self.invalid/x', '//sel%66.invalid/x', '//self.inv\talid/x']) assert.strictEqual(kept(own, t), false, t);
+  for (const t of ['/\\evil.example/x', '/\\ev%69l.example/x', '/\\atta\tcker.example/']) assert.strictEqual(kept(loose, t), true, t);
+});

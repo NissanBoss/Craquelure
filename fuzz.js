@@ -165,13 +165,13 @@ function parseArgs(argv) {
       case '--corpus': o.corpus.push(val()); break;
       case '--dict': o.dict.push(val()); break;
       case '--no-cov': o.cov = false; break;
-      case '--against': o.against = (o.against || []).concat(path.resolve(val())); break;
-      case '--changed': o.changed = path.resolve(val()); break;
+      case '--against': o.against = (o.against || []).concat(packages.real(path.resolve(val()))); break;
+      case '--changed': o.changed = packages.real(path.resolve(val())); break;
       case '--no-stubs': o.stubs = false; break;
       case '--no-inst': o.instrument = false; break;
       case '--deep-len': o.deepLen = num(a, val()); break;
       case '--internal': o.internal = true; break;
-      case '--auto': o.auto = path.resolve(val()); break;
+      case '--auto': o.auto = packages.real(path.resolve(val())); break;
       case '--scan': o.scan = val(); break;
       case '--report': o.report = val(); break;
       case '--perf': o.perf = true; break;
@@ -181,7 +181,7 @@ function parseArgs(argv) {
       case '--verbose': o.verbose = true; break;
       case '--repro': o.repro = val(); break;
       case '--minimize': o.minimize = val(); break;
-      case '--recheck': o.recheck = path.resolve(val()); break;
+      case '--recheck': o.recheck = packages.real(path.resolve(val())); break;
       case '--cmin': o.cmin = true; break;
       case '--ci': o.ci = true; break;
       case '--mode': o.mode = val(); break;
@@ -198,9 +198,9 @@ function parseArgs(argv) {
     o.target = o.auto;
     if (!o.out) o.out = path.join('fuzz-out', require('./lib/auto').locate(o.auto).name.replace(/[^\w.-]+/g, '_'));
   }
-  o.target = path.resolve(o.target);
+  o.target = packages.real(path.resolve(o.target));
   if (!o.out) o.out = path.join('fuzz-out', path.basename(o.target, '.js'));
-  o.out = path.resolve(o.out);
+  o.out = packages.real(path.resolve(o.out));
   if (o.seed === null) o.seed = crypto.randomBytes(4).readUInt32LE(0);
   return o;
 }
@@ -278,6 +278,7 @@ function reproScript(f, body) {
   const watch = [
     "const watched = { 'Object.prototype': Object.prototype, 'Array.prototype': Array.prototype, 'Function.prototype': Function.prototype, Object, globalThis };",
     'const before = new Map(Object.entries(watched).map(([n, o]) => [n, new Set(Reflect.ownKeys(o))]));',
+    "process.on('uncaughtException', (e) => console.log('then it threw:', String(e && e.message || e).split('\\n')[0]));",
     "process.on('exit', () => {",
     '  for (const [n, o] of Object.entries(watched)) {',
     '    for (const k of Reflect.ownKeys(o)) if (!before.get(n).has(k)) console.log(`polluted: ${n}[${JSON.stringify(String(k))}] =`, o[k]);',
