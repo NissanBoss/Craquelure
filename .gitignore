@@ -1,0 +1,9 @@
+node_modules/
+package-lock.json
+fuzz-out/
+corpus-min/
+reports/
+reported.txt
+_*.js
+targets/*
+!targets/example.js

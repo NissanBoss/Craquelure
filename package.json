@@ -1,0 +1,43 @@
+{
+  "name": "craquelure",
+  "version": "0.1.0",
+  "description": "Coverage-guided fuzzer for JavaScript libraries that finds logic and security bugs without a harness, and hands the maintainer a ten-line reproducer.",
+  "license": "MIT",
+  "author": "NissanBoss",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NissanBoss/craquelure.git"
+  },
+  "homepage": "https://github.com/NissanBoss/craquelure#readme",
+  "bugs": "https://github.com/NissanBoss/craquelure/issues",
+  "main": "lib/api.js",
+  "types": "lib/api.d.ts",
+  "bin": {
+    "craquelure": "fuzz.js"
+  },
+  "files": [
+    "fuzz.js",
+    "lib/",
+    "targets/example.js",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "keywords": [
+    "fuzzing",
+    "fuzzer",
+    "security",
+    "coverage",
+    "prototype-pollution",
+    "redos",
+    "differential-testing",
+    "nodejs"
+  ],
+  "type": "commonjs"
+}

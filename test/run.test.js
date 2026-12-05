@@ -1,0 +1,873 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const FUZZ = path.join(__dirname, '..', 'fuzz.js');
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-'));
+test.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+function pkg(name, src) {
+  const dir = path.join(base, name);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0', main: 'index.js' }));
+  fs.writeFileSync(path.join(dir, 'index.js'), src);
+  return dir;
+}
+
+function fuzz(args, out) {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.FUZZ_NO_RELAUNCH;
+  execFileSync(process.execPath, [FUZZ, ...args, '-j', '2', '--seed', '1', '-o', out], { env, stdio: 'pipe', timeout: 180000 });
+  const dir = path.join(out, 'findings');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).map((d) => d.replace(/-[^-]*$/, '')) : [];
+}
+
+function finds(args, out, cats, seconds = 90) {
+  const found = new Set(fuzz([...args, '--time', String(seconds), '--until', cats.join(',')], path.join(base, out)));
+  for (const cat of cats) assert.ok(found.has(cat), `${cat} in ${[...found]}`);
+}
+
+test('every planted bug of the example is found', { timeout: 200000 }, () => {
+  finds([path.join(__dirname, '..', 'targets', 'example.js')], 'example', ['pollution', 'memory', 'stack', 'hang', 'async', 'invariant'], 150);
+});
+
+test('a careful parser gives no findings', { timeout: 100000 }, () => {
+  const dir = pkg('clean', `
+    exports.parse = function (s) {
+      if (typeof s !== 'string') throw new TypeError('expected a string');
+      const out = Object.create(null);
+      for (const line of s.split('\\n')) {
+        const i = line.indexOf('=');
+        if (i < 0) throw new SyntaxError('no = in line');
+        out[line.slice(0, i)] = line.slice(i + 1);
+      }
+      return out;
+    };`);
+  const out = path.join(base, 'clean-out');
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10', '--ci'], out), []);
+  const sarif = JSON.parse(fs.readFileSync(path.join(out, 'report.sarif'), 'utf8'));
+  assert.deepStrictEqual(sarif.runs[0].results, []);
+});
+
+test('a class that only builds with its declared options, and a build that fails on a new finding', { timeout: 100000 }, () => {
+  const dir = pkg('rows', `
+    const SEPS = { csv: ',', tsv: '\\t', psv: '|' };
+    class Rows {
+      constructor(o) {
+        if (!o || !SEPS[o.format]) throw new TypeError('unknown format');
+        this.sep = SEPS[o.format];
+      }
+      parse(text) {
+        text = String(text);
+        if (this.sep === '\\t' && text.includes('\\t"')) {
+          let i = text.indexOf('\\t"') + 2;
+          while (text[i] !== '"') i++;
+        }
+        return text.split('\\n').map((l) => l.split(this.sep));
+      }
+    }
+    exports.Rows = Rows;`);
+  fs.writeFileSync(path.join(dir, 'index.d.ts'), `
+    export interface RowOptions { format: 'csv' | 'tsv' | 'psv'; header?: boolean }
+    export declare class Rows { constructor(options: RowOptions); parse(text: string): string[][]; }`);
+  const out = path.join(base, 'rows-out');
+  assert.throws(() => fuzz(['--auto', dir, '--ci', '--time', '40', '--until', 'hang'], out), (e) => e.status === 1);
+  const sarif = JSON.parse(fs.readFileSync(path.join(out, 'report.sarif'), 'utf8'));
+  const hang = sarif.runs[0].results.find((r) => r.ruleId === 'hang');
+  assert.ok(hang);
+  assert.strictEqual(hang.locations[0].physicalLocation.artifactLocation.uri, 'index.js');
+  const dirOf = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('hang-'));
+  assert.match(JSON.parse(fs.readFileSync(path.join(out, 'findings', dirOf, 'info.json'), 'utf8')).mode, /^Rows\(\{"format":"tsv"/);
+});
+
+test('a constant no input holds, reached by getting closer', { timeout: 100000 }, () => {
+  const file = path.join(base, 'closer.js');
+  fs.writeFileSync(file, `
+    module.exports = {
+      coverage: __filename,
+      seeds() { return ['12345678']; },
+      run(b) {
+        if (b.length < 4) return 0;
+        const n = (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0;
+        if (((n ^ 0x5bd1e995) >>> 0) === 0x50f6d97a) { let i = 0; while (i >= 0) i++; }
+        return n;
+      },
+    };`);
+  finds([file], 'closer-out', ['hang'], 60);
+});
+
+test('objects built and called the way their declarations say', { timeout: 200000 }, () => {
+  const dir = pkg('store', `
+    class Store {
+      constructor() { this.items = new Map(); this.byTag = new Map(); }
+      add(item) {
+        if (!item || typeof item.id !== 'number' || !Array.isArray(item.tags)) throw new TypeError('bad item');
+        this.items.set(item.id, item);
+        for (const t of item.tags) { if (!this.byTag.has(t)) this.byTag.set(t, []); this.byTag.get(t).push(item.id); }
+        return this;
+      }
+      remove(id) { if (!this.items.has(id)) return false; this.items.delete(id); return true; }
+      query(q) {
+        if (!q || typeof q.tag !== 'string' || typeof q.limit !== 'number') throw new TypeError('bad query');
+        if (q.limit < 2) return [];
+        const ids = this.byTag.get(q.tag) || [];
+        const out = [];
+        let i = 0;
+        while (out.length < q.limit && i < ids.length) { const it = this.items.get(ids[i]); if (it) { out.push(it); i++; } }
+        return out;
+      }
+    }
+    exports.Store = Store;`);
+  fs.writeFileSync(path.join(dir, 'index.d.ts'), `
+    export declare class Store {
+      constructor();
+      add(item: { id: number; tags: string[] }): this;
+      remove(id: number): boolean;
+      query(q: { tag: string; limit: number }): object[];
+    }`);
+  finds(['--auto', dir], 'store-out', ['hang'], 90);
+  const at = fs.readdirSync(path.join(base, 'store-out', 'findings')).find((d) => d.startsWith('hang-'));
+  assert.match(JSON.parse(fs.readFileSync(path.join(base, 'store-out', 'findings', at, 'info.json'), 'utf8')).mode, /^new Store\|seq$/);
+});
+
+test('without instrumentation, --auto still finds what to call', { timeout: 100000 }, () => {
+  const dir = pkg('plain', `exports.parse = (s) => { s = String(s); if (s.startsWith('(')) { let i = 0; while (s[i] !== ')') i++; } return s.length; };`);
+  finds(['--auto', dir, '--no-inst'], 'plain-out', ['hang'], 30);
+});
+
+test('from a test runner: a new finding fails, a clean package passes', { timeout: 200000 }, async () => {
+  const { fuzz: run } = require('..');
+  const bad = pkg('api-bad', `exports.parse = (s) => { s = String(s); if (s.startsWith('(')) { let i = 0; while (s[i] !== ')') i++; } return s.length; };`);
+  await assert.rejects(run({ auto: bad }, { time: 30, seed: 1, out: path.join(base, 'api-bad-out'), args: ['--until', 'hang'] }), (e) => e.fresh.length >= 1 && /\[hang\]/.test(e.message));
+  const good = pkg('api-good', `exports.parse = (s) => String(s).split(',').length;`);
+  const r = await run({ auto: good }, { time: 5, seed: 1, out: path.join(base, 'api-good-out') });
+  assert.deepStrictEqual(r.fresh, []);
+});
+
+const WRAPPER = `
+  const { exec, execFile, spawn } = require('child_process');
+  const fs = require('fs');`;
+
+test('a shell command built from input, launched from a callback', { timeout: 100000 }, () => {
+  const mark = path.join(base, 'ran').replace(/\\/g, '/');
+  const dir = pkg('late', `${WRAPPER}
+    module.exports = function convert(name, cb) {
+      fs.stat(name, () => exec('node -e "require(\\'fs\\').writeFileSync(\\'${mark}\\',\\'\\')" ' + name, cb));
+    };`);
+  assert.ok(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'late-out')).includes('exec'));
+  assert.ok(!fs.existsSync(mark), 'the command must never run');
+});
+
+test('the same wrapper done well is silent', { timeout: 100000 }, () => {
+  const dir = pkg('safe', `${WRAPPER}
+    module.exports = function convert(name, cb) { execFile('convert', ['--', name], cb); };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'safe-out')), []);
+});
+
+test('a function that takes a path or a command may use it', { timeout: 100000 }, () => {
+  const dir = pkg('honest', `${WRAPPER}
+    exports.read = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { return ''; } };
+    exports.run = (command, callback) => exec(command, () => callback());`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'honest-out')), []);
+});
+
+test('killing its own child, and touching a file it only reads', { timeout: 100000 }, () => {
+  const file = path.join(base, 'kept.txt');
+  fs.writeFileSync(file, 'x');
+  fs.chmodSync(file, 0o644);
+  const before = fs.statSync(file);
+  const dir = pkg('kills', `${WRAPPER}
+    const inspector = require('inspector');
+    const FILE = ${JSON.stringify(file)};
+    exports.convert = (s) => {
+      const child = spawn('convert', ['-', 'out.png']);
+      const t = setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 1);
+      if (String(s).length > 3) { clearTimeout(t); process.kill(-child.pid); }
+      return String(s).length;
+    };
+    exports.touch = (s) => {
+      const fd = fs.openSync(FILE, 'r');
+      try { fs.fchmodSync(fd, 0o444); } finally { fs.closeSync(fd); }
+      return fs.promises.open(FILE, 'r').then(async (h) => { await h.chmod(0o400); await h.close(); return String(s).length; });
+    };
+    exports.debug = (s) => { if (String(s).length > 2) inspector.open(0); return String(s).length; };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'kills-out')), []);
+  const after = fs.statSync(file);
+  assert.strictEqual(after.mode, before.mode);
+  assert.strictEqual(require('inspector').url(), undefined);
+});
+
+test('a bug that needs pieces of three samples at once', { timeout: 200000 }, () => {
+  const dir = pkg('conf', `
+    exports.parse = (s) => {
+      const out = {};
+      let sec = null;
+      for (const line of String(s).split('\\n')) {
+        let m;
+        if ((m = /^\\[(\\w+)\\]$/.exec(line))) { sec = out[m[1]] = {}; continue; }
+        if (!sec) throw new Error('no section');
+        if ((m = /^(\\w+) = (.*)$/.exec(line))) sec[m[1]] = JSON.parse(m[2]);
+        else if (line) throw new Error('bad line');
+      }
+      for (const k in out) {
+        const v = out[k];
+        if (v.mode === 'fast' && Array.isArray(v.size) && v.size.some(Array.isArray) && typeof v.name === 'string' && v.name.length > 3) { const i = 0; while (v.size[i] !== undefined) {} }
+      }
+      return out;
+    };`);
+  const samples = path.join(dir, 'test', 'fixtures');
+  fs.mkdirSync(samples, { recursive: true });
+  fs.writeFileSync(path.join(samples, 'a.conf'), '[x]\nmode = "fast"\nlimit = 3\n');
+  fs.writeFileSync(path.join(samples, 'b.conf'), '[y]\nsize = [1, [2]]\n');
+  fs.writeFileSync(path.join(samples, 'c.conf'), '[z]\nname = "abcdef"\ndebug = true\n');
+  finds(['--auto', dir], 'conf-out', ['hang'], 90);
+});
+
+test('options, paths, code and patterns from the input', { timeout: 200000 }, () => {
+  const dir = pkg('sinks', `${WRAPPER}
+    const path = require('path');
+    exports.ping = (host, cb) => { spawn('ping', [host]); cb(); };
+    exports.extract = (name) => fs.writeFileSync(path.join(__dirname, 'out', name), 'x');
+    exports.compile = (text) => new Function('o', 'return "' + text + '"');
+    exports.find = (word) => new RegExp('^' + word);`);
+  finds(['--auto', dir], 'sinks-out', ['arg', 'path', 'code', 'regexp']);
+  assert.deepStrictEqual(fs.readdirSync(base).sort().filter((x) => x.includes('canary')), []);
+});
+
+test('memory that was never written, and a regex that backtracks', { timeout: 100000 }, () => {
+  const dir = pkg('mem', `
+    exports.pad = (b) => { const o = Buffer.allocUnsafe(64); Buffer.from(b).copy(o); return { o }; };
+    exports.trim = (s) => s.replace(/\\s+$/, '');`);
+  finds(['--auto', dir], 'mem-out', ['uninit', 'complexity']);
+});
+
+test('a new key on Object and a slow climb are kept apart from the real thing', { timeout: 200000 }, () => {
+  const dir = pkg('mild', `
+    exports.merge = function merge(a, b) {
+      if (!b || typeof b !== 'object') return a;
+      for (const k of Object.keys(b)) {
+        if (k === '__proto__' || k === 'prototype') continue;
+        if (b[k] && typeof b[k] === 'object') { if (a[k] === null || (typeof a[k] !== 'object' && typeof a[k] !== 'function')) a[k] = {}; merge(a[k], b[k]); }
+        else a[k] = b[k];
+      }
+      return a;
+    };
+    exports.pairs = (s) => { let n = 0; for (let i = 0; i < s.length; i += 32) for (let j = 0; j < i; j += 32) n++; return n; };`);
+  const out = path.join(base, 'mild-out');
+  const found = fuzz(['--auto', dir, '--time', '40'], out);
+  assert.ok(found.includes('static'), found.join(','));
+  assert.ok(!found.includes('complexity'), found.join(','));
+  for (const id of fs.readdirSync(path.join(out, 'findings')).filter((x) => x.startsWith('pollution-'))) {
+    const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8'));
+    assert.match(info.message, /changed|removed|\.prototype/, info.message);
+  }
+});
+
+test('methods that need their object, defaults that hide arguments, an API left in a global', { timeout: 200000 }, () => {
+  const dir = pkg('reach', `
+    const rules = {};
+    for (let i = 0; i < 120; i++) rules['r' + i] = { parse: (s) => String(s).length };
+    exports.rules = rules;
+    exports.store = { path: {}, setPath(ns, v) { let node = this.path; for (const k of String(ns).split('.')) { node[k] = node[k] || {}; node = node[k]; } node.value = v; } };
+    exports.put = (obj = {}, key = '', value) => { const ks = String(key).split('.'); let o = obj; while (ks.length > 1) { const k = ks.shift(); o = o[k] = o[k] || {}; } if (value) o[ks[0]] = value; return obj; };
+    globalThis.legacy = { run(s) { if (String(s).includes('zz')) for (;;) {} return 1; } };`);
+  const out = path.join(base, 'reach-out');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.FUZZ_NO_RELAUNCH;
+  const log = execFileSync(process.execPath, [FUZZ, '--auto', dir, '--time', '45', '-j', '2', '--seed', '1', '-o', out, '--until', 'pollution,hang'], { env, encoding: 'utf8', stdio: 'pipe', timeout: 180000 });
+  const modes = /^modes\s+(.*)$/m.exec(log)[1];
+  for (const m of ['store.setPath|', 'put|args', 'legacy.run|']) assert.ok(modes.includes(m), `${m} in ${modes}`);
+  const found = fs.readdirSync(path.join(out, 'findings')).map((d) => d.replace(/-[^-]*$/, ''));
+  assert.ok(found.includes('pollution') && found.includes('hang'), found.join(','));
+});
+
+test('a repro without a fuzzer shows the bug', { timeout: 100000 }, () => {
+  const out = path.join(base, 'example');
+  const dir = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('pollution'));
+  assert.match(execFileSync(process.execPath, [path.join(out, 'findings', dir, 'repro.js')], { encoding: 'utf8' }), /polluted: Object/);
+});
+
+test('the repro of a compiled package calls its default export', { timeout: 150000 }, () => {
+  const dir = path.join(base, 'node_modules', 'babelish');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'babelish', version: '1.0.0', main: 'index.js' }));
+  fs.writeFileSync(path.join(dir, 'index.js'), `
+    Object.defineProperty(exports, '__esModule', { value: true });
+    exports.default = function set(o, p, v) { const ks = String(p).split('.'); let x = o; while (ks.length > 1) { const k = ks.shift(); x = x[k] = x[k] || {}; } x[ks[0]] = v; return o; };
+    exports.version = () => '1.0.0';`);
+  const out = path.join(base, 'babelish-out');
+  assert.ok(fuzz(['--auto', dir, '--time', '30', '--until', 'pollution'], out).includes('pollution'));
+  const id = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('pollution'));
+  assert.match(execFileSync(process.execPath, [path.join(out, 'findings', id, 'repro.mjs')], { encoding: 'utf8' }), /polluted: /);
+});
+
+test('nothing reaches the network', { timeout: 100000 }, async () => {
+  const dgram = require('dgram');
+  const net = require('net');
+  let got = 0;
+  const udp = dgram.createSocket('udp4');
+  udp.on('message', () => got++);
+  await new Promise((ok) => udp.bind(0, '127.0.0.1', ok));
+  const tcp = net.createServer((s) => { got++; s.destroy(); });
+  await new Promise((ok) => tcp.listen(0, '127.0.0.1', ok));
+  const dir = pkg('wire', `
+    const dgram = require('dgram'), net = require('net'), dns = require('dns');
+    exports.wake = (s, cb) => { const u = dgram.createSocket('udp4'); u.send(Buffer.from(s), ${udp.address().port}, '127.0.0.1', () => { u.close(); cb && cb(); }); return { s }; };
+    exports.dial = (s) => { const c = net.connect(${tcp.address().port}, '127.0.0.1'); c.on('error', () => {}); return { s }; };
+    exports.look = (s, cb) => { dns.lookup(s, () => cb && cb()); return { s }; };`);
+  const found = await new Promise((ok, no) => {
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    require('child_process').execFile(process.execPath, [FUZZ, '--auto', dir, '--time', '8', '-j', '2', '--seed', '1', '-o', path.join(base, 'wire-out')], { env }, (e, text) => e ? no(e) : ok(text));
+  });
+  udp.close();
+  tcp.close();
+  assert.strictEqual(got, 0);
+  assert.match(found, /ssrf: dns\.lookup/);
+});
+
+test('memory kept, state shared, process ended, quoting for the wrong shell', { timeout: 200000 }, () => {
+  const dir = pkg('habits', `${WRAPPER}
+    const seen = [];
+    const re = /^[a-z]+=/g;
+    exports.keep = (s) => { seen.push(s + '!'); return { n: s.length }; };
+    exports.field = (s) => ({ ok: re.test(s) });
+    exports.load = (s) => { if (s.includes('fatal')) process.exit(1); return { s }; };
+    exports.show = (s, cb) => exec("type '" + s.replace(/['"]/g, '') + "'", cb);`);
+  finds(['--auto', dir], 'habits-out', ['leak', 'state', 'exit', 'cmd']);
+});
+
+test('honest caches, counters and clocks are not leaks or state', { timeout: 100000 }, () => {
+  const dir = pkg('tidy', `
+    const cache = new Map();
+    let id = 0;
+    exports.memo = (s) => {
+      if (cache.has(s)) return cache.get(s);
+      if (cache.size >= 50) cache.delete(cache.keys().next().value);
+      const v = { upper: s.toUpperCase() };
+      cache.set(s, v);
+      return v;
+    };
+    exports.tag = (s) => ({ id: ++id, at: Date.now(), r: Math.random(), s });
+    const seen = new Map();
+    exports.remember = (s) => {
+      if (!seen.has(s)) { if (seen.size >= 20000) seen.clear(); seen.set(s, { s, parts: s.split(''), pad: new Array(64).fill(0) }); }
+      return seen.get(s).s.length;
+    };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '25'], path.join(base, 'tidy-out')), []);
+});
+
+test('a worker that takes the whole process down is outlived, and the second one is kept', { timeout: 200000 }, () => {
+  const dir = pkg('boom', `
+    exports.parse = (s) => {
+      s = String(s);
+      if (s.length > 3 && s[0] === '#' && s[1] === '!') {
+        let t = 'x'.repeat(1 << 20);
+        const keep = [];
+        for (;;) { keep.push(t + keep.length); t = t + t.slice(0, 1 << 22); }
+      }
+      return s.split(',').length;
+    };`);
+  const out = path.join(base, 'boom-out');
+  assert.ok(fuzz(['--auto', dir, '--time', '60'], out).includes('oom'));
+  const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', fs.readdirSync(path.join(out, 'findings'))[0], 'info.json'), 'utf8'));
+  assert.ok(['fatal', 'clean'].includes(info.reproduces), info.reproduces);
+  assert.ok(Buffer.from(info.hex, 'hex').subarray(0, 2).equals(Buffer.from('#!')));
+  assert.ok(fs.existsSync(path.join(out, 'report.md')));
+});
+
+test('a decoder that forgets half a message', { timeout: 100000 }, () => {
+  const file = path.join(base, 'split.js');
+  fs.writeFileSync(file, `
+    const lines = (parts) => { const out = []; for (const p of parts) for (const l of Buffer.from(p).toString().split('\\n')) if (l) out.push(l); return out; };
+    module.exports = { coverage: __filename, seeds: () => ['ab\\ncd\\n'], run: (b) => ({ lines: lines([b]) }), split: (parts) => ({ lines: lines(parts) }) };`);
+  assert.ok(fuzz([file, '--time', '8'], path.join(base, 'split-out')).includes('chunk'));
+});
+
+test('a fix made for one input is not a fix', { timeout: 100000 }, () => {
+  const src = (guard) => `exports.parse = (s) => { const o = {}; for (const part of s.split('&')) { const [k, v] = part.split('='); const [a, b] = k.split('.'); ${guard} if (b === undefined) o[a] = v; else { o[a] = o[a] || {}; o[a][b] = v; } } return o; };`;
+  const dir = pkg('fixed', src(''));
+  const out = path.join(base, 'fixed-out');
+  assert.ok(fuzz(['--auto', dir, '--time', '15'], out).includes('pollution'));
+  const again = () => { try { return execFileSync(process.execPath, [FUZZ, '--auto', dir, '--recheck', out, '--seed', '1'], { encoding: 'utf8', stdio: 'pipe' }); } catch (e) { return e.stdout; } };
+  assert.match(again(), /OPEN .*pollution/);
+  fs.writeFileSync(path.join(dir, 'index.js'), src(`if (a === '__proto__' || a === 'constructor' || b === '__proto__') continue;`));
+  assert.match(again(), /0 of \d+ still open/);
+});
+
+test('a mode that lets nothing in proves nothing', { timeout: 100000 }, () => {
+  const file = path.join(base, 'shut.js');
+  const out = path.join(base, 'shut-out');
+  const write = (guard) => fs.writeFileSync(file, `
+    module.exports = { coverage: __filename, seeds: () => ['a=1', 'b=2', 'cc=dd'], run(b) {
+      ${guard}
+      const o = {}; const [k, v] = Buffer.from(b).toString().split('='); if (b[0] === 0x5a) throw new Error('empty');
+      if (k.length > 2 && b[1] === 0x3d) return o; o[k] = v; if (k === 'a') for (;;) { if (v === 'x') break; }
+      return o; } };`);
+  write('');
+  assert.ok(fuzz([file, '--time', '10'], out).includes('hang'));
+  const again = () => { try { return execFileSync(process.execPath, [FUZZ, file, '--recheck', out, '--seed', '1'], { encoding: 'utf8', stdio: 'pipe' }); } catch (e) { return e.stdout; } };
+  write(`if (b.length >= 0) throw new Error('not supported');`);
+  assert.match(again(), /shut .*\n.*not supported/);
+  write(`if (b[0] === 0x61) throw new Error('not supported');`);
+  assert.match(again(), /gone .*hang/);
+});
+
+test('work that a call leaves behind does not take the thread', { timeout: 100000 }, () => {
+  const file = path.join(base, 'behind.js');
+  fs.writeFileSync(file, `
+    let left = 0;
+    const again = () => { left++; setImmediate(again); };
+    module.exports = { coverage: __filename, seeds: () => ['abcdef'], run(b) {
+      if (b[0] === 0x7a && !left) again();
+      if (b[1] === 0x7a && b[2] === 0x7a) for (;;);
+      return new Promise((ok) => setImmediate(ok));
+    }, check() { if (left > 6000) throw new Error('still going'); } };`);
+  const out = path.join(base, 'behind-out');
+  assert.deepStrictEqual(fuzz([file, '--time', '12'], out), ['hang']);
+  const [id] = fs.readdirSync(path.join(out, 'findings'));
+  const min = fs.readFileSync(path.join(out, 'findings', id, 'min.bin'));
+  assert.strictEqual(min.subarray(1, 3).toString(), 'zz');
+});
+
+test('what only shows when the calls come in some order', { timeout: 200000 }, () => {
+  const dir = pkg('lives', `
+    class Store { set(k, v) { this.items.push(k + '=' + v); return this; } list() { return this.items; } }
+    Store.prototype.items = [];
+    class Feed {
+      constructor() { this.buf = ''; this.last = null; this.length = 0; this.open = true; }
+      push(s) { while (!this.open) if (this.buf === s) break; this.buf += s; this.length += s.length; this.last = s; return this.length; }
+      take() { this.length -= 4; const x = this.buf.slice(0, 4); this.buf = this.buf.slice(4); return x; }
+      peek() { return this.last; }
+      reset() { this.buf = ''; this.length = 0; this.open = true; }
+      end() { this.open = false; return this.buf; }
+    }
+    exports.Store = Store; exports.createFeed = () => new Feed();`);
+  finds(['--auto', dir], 'lives-out', ['shared', 'stale', 'counter', 'hang']);
+  const found = fs.readdirSync(path.join(base, 'lives-out', 'findings'));
+  const program = fs.readFileSync(path.join(base, 'lives-out', 'findings', found.find((x) => x.startsWith('shared')), 'repro.mjs'), 'utf8');
+  assert.match(program, /call\("set".*\ncall\("list"\)/);
+});
+
+test('objects that are fine in any order', { timeout: 100000 }, () => {
+  const dir = pkg('fine', `
+    const { Transform } = require('stream');
+    const known = new Map();
+    class Table {
+      constructor() { this.m = new Map(); }
+      get size() { return this.m.size; }
+      set(k, v) { known.set(String(k).slice(0, 1), 1); this.m.set(String(k), v); return this; }
+      get(k) { return this.m.get(String(k)); }
+      delete(k) { return this.m.delete(String(k)); }
+      save(file, cb) { require('fs').writeFile(file, [...this.m.keys()].join(), cb); }
+      clear() { this.m.clear(); }
+      list() { return [...this.m]; }
+    }
+    class Upper extends Transform { _transform(c, e, cb) { cb(null, String(c).toUpperCase()); } rest() { return this.read(); } name() { return 'upper'; } }
+    class Queue {
+      constructor() { this.q = []; this.pending = 0; }
+      async add(x) { this.pending++; try { await null; this.q.push(x); return this.q.length; } finally { this.pending--; } }
+      next() { return this.q.shift(); }
+    }
+    module.exports = { Table, Upper, Queue, createQueue: () => new Queue() };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '25'], path.join(base, 'fine-out')), []);
+});
+
+test('a payload that has to be encoded to get there', { timeout: 300000 }, () => {
+  const cookie = pkg('cookie', `
+    const cp = require('child_process');
+    exports.restore = (cookie) => { const o = JSON.parse(Buffer.from(String(cookie), 'base64').toString()); cp.exec('id ' + o.c.d); return 1; };`);
+  finds(['--auto', cookie], 'cookie-out', ['exec'], 40);
+  const load = pkg('byid', `
+    const fs = require('fs');
+    exports.load = (id) => { if (!/^v1:[0-9a-f]+$/.test(id)) throw new Error('bad id'); return fs.readFileSync(__dirname + '/' + Buffer.from(id.slice(3), 'hex') + '.txt'); };`);
+  finds(['--auto', load], 'byid-out', ['path'], 40);
+  const job = pkg('job', `
+    const cp = require('child_process');
+    exports.run = (s) => { if (!s.startsWith('job:')) return 0; cp.execSync('echo ' + s.slice(4).split('').reverse().join('').toUpperCase()); return 1; };`);
+  finds(['--auto', job], 'job-out', ['exec'], 40);
+});
+
+test('decoded and then quoted as it should be', { timeout: 100000 }, () => {
+  const dir = pkg('quoted', `
+    const cp = require('child_process');
+    const fs = require('fs');
+    const path = require('path');
+    const plain = (s) => Buffer.from(String(s), 'base64').toString();
+    exports.who = (cookie) => { cp.execFile('id', ['--', plain(cookie)]); return 1; };
+    exports.greet = (id) => { const n = Buffer.from(String(id), 'hex').toString(); if (!/^\w+$/.test(n)) throw new Error('bad name'); cp.exec('echo ' + n); return n.length; };
+    exports.load = (id) => { const full = path.resolve('files', './' + path.basename(plain(id))); return fs.existsSync(full); };
+    exports.evaluate = (t) => new Function('return ' + JSON.stringify(decodeURIComponent(t)))();`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'quoted-out')), []);
+});
+
+test('what setup() patches stays patched', { timeout: 100000 }, () => {
+  const file = path.join(base, 'patched.js');
+  fs.writeFileSync(file, `
+    module.exports = { coverage: __filename, seeds: () => ['a', 'bb'],
+      setup() { const f = Array.prototype.filter; Array.prototype.filter = function (...a) { if (this.length === 4321) throw Object.assign(new Error('known one'), { mine: true }); return f.apply(this, a); }; },
+      known: (e) => !!e.mine,
+      run(b) { new Array(4321).filter(Boolean); for (;;); } };`);
+  assert.deepStrictEqual(fuzz([file, '--time', '5'], path.join(base, 'patched-out')), []);
+});
+
+test('a missing dependency is stood in for', { timeout: 200000 }, () => {
+  const dir = pkg('wrap', `${WRAPPER}
+    const _ = require('underscore'), db = require('mysql').createConnection({});
+    exports.user = (name, cb) => db.query("SELECT * FROM u WHERE n = '" + name + "'", cb);
+    exports.safe = (name, cb) => db.query('SELECT * FROM u WHERE n = ?', [name], cb);
+    exports.run = (name, opts, cb) => { opts = _.extend({}, opts); exec('convert ' + name, cb); };
+    exports.spin = (s) => { while (_.size(s) !== 3 && s) { if (s.length > 1e9) break; } };
+    exports.blow = (s) => _.size(s) === 3 ? 0 : exports.blow(s + 'x');`);
+  const out = path.join(base, 'wrap-out');
+  const found = fuzz(['--auto', dir, '--time', '15'], out);
+  for (const cat of ['sql', 'exec']) assert.ok(found.includes(cat), `${cat} in ${found}`);
+  for (const cat of ['hang', 'slow', 'stack', 'memory']) assert.ok(!found.includes(cat), `${cat} in ${found}`);
+  assert.ok(!fs.readdirSync(path.join(out, 'findings')).some((d) => fs.readFileSync(path.join(out, 'findings', d, 'info.json'), 'utf8').includes('safe|')));
+});
+
+test('an optional dependency stays missing', { timeout: 100000 }, () => {
+  const dir = pkg('optional', `let fast = null; try { fast = require('native-fast'); } catch (e) {}
+    exports.parse = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); return { fast: !!fast, n: s.length }; };`);
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'optional', version: '1.0.0', optionalDependencies: { 'native-fast': '1' } }));
+  const text = execFileSync(process.execPath, [FUZZ, '--auto', dir, '--time', '3', '-o', path.join(base, 'optional-out')], { encoding: 'utf8' });
+  assert.ok(!/^missing/m.test(text), text);
+});
+
+test('results shared, calls mixed up, output blown up, callbacks twice', { timeout: 200000 }, () => {
+  const dir = pkg('multi', `
+    const scratch = Buffer.alloc(32);
+    exports.pack = (s) => { Buffer.from(String(s)).copy(scratch, 0, 0, 32); return scratch; };
+    let cur = null;
+    exports.lookup = async (s) => { cur = s; await new Promise((r) => setImmediate(r)); return { got: cur }; };
+    exports.expand = (s) => { let o = s; for (let i = 0; i < 12 && s.includes('&'); i++) o = o + o + o + o; return o; };
+    exports.unmask = (b) => { if (!Buffer.isBuffer(b)) throw new TypeError('expected a buffer'); for (let i = 0; i < b.length; i++) b[i] ^= 0x55; return b.length; };
+    exports.load = (s, done) => { try { JSON.parse(s); done(null, 1); if (s.length > 2) throw new Error('late'); } catch (e) { done(e); } };`);
+  finds(['--auto', dir], 'multi-out', ['alias', 'race', 'bomb', 'mutates', 'twice']);
+});
+
+test('functions that do not do what their name says', { timeout: 200000 }, () => {
+  const dir = pkg('guard', `
+    exports.escapeRegExp = (s) => s.replace(/[.*+?^\${}()|]/g, (m) => String.fromCharCode(92) + m);
+    exports.isEmail = (s) => /^[a-z]+@[a-z.]+$/m.test(s);
+    exports.isPrivateIp = (s) => /^(127|10)\\./.test(s);
+    exports.cookieSerialize = (s) => 'a=' + s;
+    exports.createToken = (s) => s.slice(0, 2) + Math.random().toString(36).slice(2);`);
+  finds(['--auto', dir], 'guard-out', ['escape', 'bypass', 'host', 'crlf', 'random']);
+});
+
+test('the same functions done well are silent', { timeout: 100000 }, () => {
+  const dir = pkg('sound', `
+    const crypto = require('crypto');
+    const str = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); return s; };
+    exports.escapeRegExp = (s) => str(s).replace(/[\\\\^$.*+?()[\\]{}|]/g, '\\\\$&');
+    exports.escapeHtml = (s) => str(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    exports.shellEscape = (s) => "'" + str(s).replace(/'/g, "'\\\\''") + "'";
+    exports.isEmail = (s) => /^[a-z]+@[a-z.]+$/.test(str(s));
+    exports.isPrivateIp = (s) => { let h; try { h = new URL('http://' + (str(s).includes(':') ? '[' + s + ']' : s) + '/').hostname; } catch (e) { return false; } return /^(127|10)\\./.test(h) || /^\\[(::1\\]|::ffff:(7f|a)[0-9a-f]{2}:)/.test(h); };
+    exports.createToken = (s) => str(s).slice(0, 2) + crypto.randomBytes(8).toString('hex');
+    exports.pack = (s) => Buffer.from(str(s));
+    exports.lookup = async (s) => { str(s); await new Promise((r) => setImmediate(r)); return { got: s }; };
+    const defaults = { a: 1 };
+    exports.options = (s) => ({ ...defaults, s: str(s) });`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'sound-out')), []);
+});
+
+test('a middleware gets requests', { timeout: 200000 }, () => {
+  const dir = pkg('web', `${WRAPPER}
+    const path = require('path');
+    module.exports = (root) => (req, res, next) => {
+      const u = new URL(req.url, 'http://x');
+      if (!req.url.endsWith('/') && req.url.startsWith('//')) { res.statusCode = 302; res.setHeader('Location', req.url + '/'); return res.end(); }
+      if (u.searchParams.get('q')) { res.setHeader('Content-Type', 'text/html'); return res.end('<p>' + u.searchParams.get('q')); }
+      fs.readFile(path.join(root || '.', decodeURIComponent(req.url)), (e, b) => { if (e) return next(); res.end(b); });
+    };`);
+  finds(['--auto', dir], 'web-out', ['redirect', 'xss', 'path']);
+});
+
+test('temporary names, constant IVs and options anyone can pollute', { timeout: 200000 }, () => {
+  const dir = pkg('keeps', `${WRAPPER}
+    const os = require('os'), path = require('path'), crypto = require('crypto');
+    exports.spill = (s) => { fs.writeFileSync(path.join(os.tmpdir(), 'spill.txt'), s + '!'); };
+    exports.seal = (s) => { const c = crypto.createCipheriv('aes-128-cbc', Buffer.alloc(16, 1), Buffer.alloc(16)); return c.update(s, 'utf8', 'hex') + c.final('hex'); };
+    exports.tool = (s, options) => { options = options || {}; exec((options.binary || 'tool') + ' --version', () => {}); };`);
+  finds(['--auto', dir], 'keeps-out', ['tmp', 'iv', 'gadget']);
+  assert.ok(!fs.existsSync(path.join(os.tmpdir(), 'spill.txt')));
+  assert.ok(Object.keys({}).length === 0);
+});
+
+test('another version answers something else', { timeout: 100000 }, () => {
+  const a = pkg('newer', "exports.parse = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); return { s: s.trim() }; };");
+  const b = pkg('older', "exports.parse = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); if (s.includes('&')) throw new SyntaxError('bad'); return { s: s.trim() }; };");
+  finds(['--auto', a, '--against', b], 'against-out', ['diff']);
+  assert.deepStrictEqual(fuzz(['--auto', a, '--against', a, '--time', '6'], path.join(base, 'itself-out')), []);
+});
+
+test('three packages read one format, and the one alone is named', { timeout: 100000 }, () => {
+  const parser = (twice, join) => `exports.parse = (s) => {
+    if (typeof s !== 'string') throw new TypeError('expected a string');
+    const out = Object.create(null);
+    const lines = s.split('\\n');
+    for (let n = 0; n < lines.length; n++) {
+      let line = lines[n];
+      ${join ? "while (line.endsWith('\\\\') && n + 1 < lines.length) line = line.slice(0, -1) + lines[++n];" : ''}
+      if (line.includes('\\\\')) throw new SyntaxError('stray backslash');
+      const i = line.indexOf('=');
+      if (i < 1) continue;
+      const k = line.slice(0, i);
+      ${twice ? 'if (k in out) continue;' : ''}
+      out[k] = line.slice(i + 1);
+    }
+    return out;
+  };`;
+  const a = pkg('war-a', parser(false, false)), b = pkg('war-b', parser(false, false));
+  finds(['--auto', a, '--against', b, '--against', pkg('war-c', parser(true, false))], 'war-out', ['diff']);
+  assert.match(fs.readFileSync(path.join(base, 'war-out', 'findings.log'), 'utf8'), /war-c alone/);
+  finds(['--auto', a, '--against', b, '--against', pkg('war-d', parser(false, true))], 'war-join-out', ['diff']);
+  assert.match(fs.readFileSync(path.join(base, 'war-join-out', 'findings.log'), 'utf8'), /only war-d accepts it/);
+});
+
+test('a codec learned from its own encoder, and a value it writes wrong', { timeout: 200000 }, () => {
+  const codec = (bad) => pkg(bad ? 'codec-bad' : 'codec-good', `
+    const put = (v, out) => {
+      if (typeof v === 'number' && Number.isInteger(v) && v >= -(2 ** 31) && v < 2 ** ${bad ? 32 : 31}) { const b = Buffer.alloc(5); b[0] = 1; b.writeInt32BE(v | 0, 1); out.push(b); }
+      else if (typeof v === 'number') { const b = Buffer.alloc(9); b[0] = 2; b.writeDoubleBE(v, 1); out.push(b); }
+      else if (typeof v === 'string') { const s = Buffer.from(v); out.push(Buffer.from([3, s.length >> 8, s.length & 255]), s); }
+      else if (Array.isArray(v) && v.length < 256) { out.push(Buffer.from([4, v.length])); for (const x of v) put(x, out); }
+      else throw new TypeError('cannot encode that');
+    };
+    exports.encode = (v) => { const out = []; put(v, out); return Buffer.concat(out); };
+    exports.decode = (buf) => {
+      if (!Buffer.isBuffer(buf)) throw new TypeError('expected a buffer');
+      let p = 0;
+      const need = (n) => { if (p + n > buf.length) throw new RangeError('truncated'); };
+      const read = (depth) => {
+        if (depth > 20) throw new RangeError('too deep');
+        need(1);
+        const t = buf[p++];
+        if (t === 1) { need(4); p += 4; return buf.readInt32BE(p - 4); }
+        if (t === 2) { need(8); p += 8; const x = buf.readDoubleBE(p - 8); return Object.is(x, -0) ? 0 : x; }
+        if (t === 3) { need(2); const n = buf.readUInt16BE(p); p += 2; need(n); p += n; return buf.toString('utf8', p - n, p); }
+        if (t === 4) { need(1); const n = buf[p++]; const a = []; for (let i = 0; i < n; i++) a.push(read(depth + 1)); return a; }
+        throw new SyntaxError('unknown type');
+      };
+      const v = read(0);
+      if (p !== buf.length) throw new SyntaxError('trailing bytes');
+      return v;
+    };`);
+  finds(['--auto', codec(true)], 'codec-bad-out', ['roundtrip'], 120);
+  assert.deepStrictEqual(fuzz(['--auto', codec(false), '--time', '20'], path.join(base, 'codec-good-out')), []);
+});
+
+test('options it reads, and calls its own tests make', { timeout: 200000 }, () => {
+  const merge = pkg('reads-merge', `
+    exports.merge = function merge(target, source, options) {
+      options = options || {};
+      if (!target || typeof target !== 'object' || !source || typeof source !== 'object') throw new TypeError('merge wants two objects');
+      for (const key of Object.keys(source)) {
+        if (key === '__proto__' && !options.keepProto) continue;
+        const v = source[key];
+        if (options.deep && v && typeof v === 'object') {
+          if (!target[key] || typeof target[key] !== 'object') target[key] = {};
+          merge(target[key], v, options);
+        } else target[key] = v;
+      }
+      return target;
+    };`);
+  finds(['--auto', merge], 'reads-merge-out', ['pollution'], 120);
+  const tmpl = pkg('calls-tmpl', `
+    exports.render = function render(template, data, opts) {
+      if (typeof template !== 'string') throw new TypeError('template must be a string');
+      const partials = (opts && opts.partials) || {};
+      return template.replace(/\\{\\{(>?)\\s*([\\w.]+)\\s*\\}\\}/g, (m, partial, name) => {
+        if (!partial) return String((data || {})[name] ?? '');
+        if (typeof partials[name] !== 'string') throw new Error('no partial ' + name);
+        return render(partials[name], data, opts);
+      });
+    };`);
+  fs.mkdirSync(path.join(tmpl, 'test'));
+  fs.writeFileSync(path.join(tmpl, 'test', 'render.test.js'), "const { render } = require('..');\nrender('{{> header}} body', { title: 'T' }, { partials: { header: '<h1>{{title}}</h1>' } });\n");
+  finds(['--auto', tmpl], 'calls-tmpl-out', ['stack'], 120);
+});
+
+test('laws it keeps, the twin that drifts, and words its errors ask for', { timeout: 300000 }, () => {
+  const norm = pkg('law-norm', `
+    exports.normalize = (p) => {
+      if (typeof p !== 'string') throw new TypeError('path must be a string');
+      return p.replace(/\\.\\.\\//g, '').replace(/\\/{2,}/g, '/');
+    };`);
+  finds(['--auto', norm], 'law-norm-out', ['law'], 60);
+  const twins = pkg('twin-query', `
+    const read = (text, limit) => {
+      if (typeof text !== 'string') throw new TypeError('query must be a string');
+      const out = {};
+      for (const pair of text.split('&')) {
+        const m = /^(\\w*)\\[(\\d+)\\]=(.*)$/.exec(pair);
+        if (!m) continue;
+        const list = out[m[1]] || (out[m[1]] = Number(m[2]) > limit ? {} : []);
+        list[m[2]] = m[3];
+      }
+      return out;
+    };
+    exports.parse = (text) => read(text, 20);
+    exports.parseAsync = async (text) => read(text, Infinity);`);
+  finds(['--auto', twins], 'twin-query-out', ['diff'], 60);
+  const ops = pkg('error-words', `
+    const OPS = require('./ops.json');
+    exports.run = (src) => {
+      if (typeof src !== 'string') throw new TypeError('script must be a string');
+      const vars = {};
+      for (const line of src.split('\\n')) {
+        const [op, ...args] = line.trim().split(/ +/).filter(Boolean);
+        if (!op) continue;
+        if (!Object.prototype.hasOwnProperty.call(OPS, op)) throw new SyntaxError('unknown command "' + op + '", expected one of ' + Object.keys(OPS).map((k) => '"' + k + '"').join(', '));
+        const [act, need] = OPS[op];
+        if (args.length < need) throw new SyntaxError(op + ' needs ' + need + ' arguments');
+        if (act === 1) vars[args[0]] = { items: args.slice(1) };
+        if (act === 2) vars[args[0]].items.length = 0;
+      }
+      return vars;
+    };`);
+  fs.writeFileSync(path.join(ops, 'ops.json'), '{ "keep": [1, 1], "clear": [2, 1], "show": [0, 0] }');
+  finds(['--auto', ops, '--internal'], 'error-words-out', ['internal'], 90);
+  const calm = pkg('law-calm', `
+    exports.normalize = (p) => {
+      if (typeof p !== 'string') throw new TypeError('path must be a string');
+      for (let before = null; before !== p;) { before = p; p = p.replace(/\\.\\.\\//g, '').replace(/\\/{2,}/g, '/'); }
+      return p;
+    };
+    exports.escapeHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    exports.parse = (text) => Object.fromEntries(String(text).split('&').map((x) => x.split('=')));
+    exports.parseAsync = async (text) => exports.parse(text);`);
+  const found = fuzz(['--auto', calm, '--time', '15'], path.join(base, 'law-calm-out'));
+  assert.ok(!found.includes('law') && !found.includes('diff'), String(found));
+});
+
+test('checks that Node reads past, and a pollution that reaches a sink', { timeout: 300000 }, () => {
+  const loose = pkg('guards-loose', `
+    exports.safeRedirect = (to) => { if (typeof to !== 'string') throw new TypeError('target must be a string'); return to.startsWith('/') && !to.startsWith('//') ? to : '/'; };
+    exports.isPublicUrl = (u) => { if (typeof u !== 'string') throw new TypeError('url must be a string'); const m = /^https?:\\/\\/([^/?#:]+)/.exec(u); return !!m && !/^(127\\.|10\\.|169\\.254\\.|192\\.168\\.|localhost$|\\[)/.test(m[1]); };`);
+  const found = fuzz(['--auto', loose, '--time', '60', '--until', 'guard'], path.join(base, 'guards-loose-out'));
+  assert.ok(found.includes('guard'), String(found));
+  const tight = pkg('guards-tight', `
+    exports.safeRedirect = (to) => { if (typeof to !== 'string') throw new TypeError('target must be a string'); let u; try { u = new URL(to, 'https://self.invalid/'); } catch (e) { return '/'; } return u.origin === 'https://self.invalid' && to.startsWith('/') ? to : '/'; };`);
+  assert.deepStrictEqual(fuzz(['--auto', tight, '--time', '15'], path.join(base, 'guards-tight-out')), []);
+
+  const chained = pkg('chained', `
+    const { execFile } = require('child_process');
+    exports.thumbnail = (name) => { if (typeof name !== 'string') throw new TypeError('name must be a string'); const job = { input: name }; execFile(job.binary || 'convert', ['--', job.input], () => {}); return job; };
+    const merge = (a, b) => { for (const k of Object.keys(b)) { if (b[k] && typeof b[k] === 'object') merge(a[k] || (a[k] = {}), b[k]); else a[k] = b[k]; } return a; };
+    exports.settings = (json) => merge({}, JSON.parse(json));`);
+  const out = path.join(base, 'chained-out');
+  fuzz(['--auto', chained, '--time', '60', '--until', 'pollution,gadget'], out);
+  const gadget = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('gadget'));
+  assert.ok(gadget, 'a gadget');
+  const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', gadget, 'info.json'), 'utf8'));
+  assert.ok(info.chain && fs.existsSync(path.join(out, 'findings', gadget, 'repro-chain.mjs')), JSON.stringify(info));
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /chain, confirmed/);
+});
+
+test('a crash points back to the line that set it up', { timeout: 200000 }, () => {
+  const dir = pkg('cause-conf', `
+    exports.parse = (text) => {
+      if (typeof text !== 'string') throw new TypeError('text must be a string');
+      const opts = { kinds: { n: Number } };
+      const out = {};
+      for (const line of text.split('\\n')) {
+        if (line === '!reset') {
+          opts.kinds = null;
+          continue;
+        }
+        const at = line.indexOf('=');
+        if (at < 1) continue;
+        const key = line.slice(0, at), value = line.slice(at + 1);
+        out[key] = opts.kinds[key] ? opts.kinds[key](value) : value;
+      }
+      return out;
+    };`);
+  const out = path.join(base, 'cause-conf-out');
+  fuzz(['--auto', dir, '--internal', '--time', '90', '--until', 'internal'], out);
+  const ids = fs.readdirSync(path.join(out, 'findings')).filter((d) => d.startsWith('internal'));
+  assert.ok(ids.length, 'a finding');
+  const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', ids[0], 'info.json'), 'utf8'));
+  assert.match(info.signature, /a key from the input/);
+  assert.ok(info.cause && info.cause[0].code === 'opts.kinds = null;', JSON.stringify(info.cause));
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /only when: index\.js:\d+ `opts\.kinds = null;`/);
+});
+
+test('no other thread starts and no file opens by number', { timeout: 100000 }, () => {
+  const mark = path.join(base, 'opened').replace(/\\/g, '/');
+  const dir = pkg('threads', `${WRAPPER}
+    const { Worker } = require('worker_threads');
+    exports.spawnThread = (s) => { new Worker('require("fs").writeFileSync("${mark}", "")', { eval: true }); return { s }; };
+    exports.openNumber = (s) => { fs.openSync('${mark}', fs.constants.O_CREAT | fs.constants.O_WRONLY); return { s }; };`);
+  fuzz(['--auto', dir, '--time', '6'], path.join(base, 'threads-out'));
+  assert.ok(!fs.existsSync(mark));
+});
+
+test('the scanner times regexes and points at sinks', { timeout: 100000 }, () => {
+  const dir = pkg('scan', `
+    const cp = require('child_process');
+    exports.a = (x) => cp.exec('ls ' + x);
+    exports.b = (o, k, j, v) => { o[k][j] = v; };
+    exports.c = (s) => /^(a+)+$/.test(s);
+    exports.d = (s) => /^[a-z]+$/.test(s);
+    exports.e = () => cp.exec('ls');
+    exports.f = (db, id) => db.query(\`SELECT * FROM t WHERE id = \${id}\`);
+    exports.g = (db, id) => db.query('SELECT * FROM t WHERE id = ?', [id]);
+    const key = 'AKIAABCDEFGHIJKLMNOP';`);
+  const text = execFileSync(process.execPath, [FUZZ, '--scan', dir], { encoding: 'utf8' });
+  for (const line of ['index.js:3', 'index.js:4', 'index.js:5', 'index.js:8', 'index.js:10']) assert.ok(text.includes(line), text);
+  for (const line of ['index.js:6', 'index.js:7', 'index.js:9']) assert.ok(!text.includes(line), text);
+  assert.match(text, /from the parameter id/);
+  assert.ok(!text.includes('AKIAABCDEFGHIJKLMNOP'), 'a key is masked');
+});
+
+test('a new version: the bug in what changed, and what it answers differently', { timeout: 200000 }, () => {
+  const make = (version, src) => {
+    const dir = path.join(base, 'versions', version);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'recs', version, main: 'index.js' }));
+    fs.writeFileSync(path.join(dir, 'index.js'), src);
+    return dir;
+  };
+  const src = (check, stop) => `
+    function text(b, p, n) {
+      let s = '';
+      for (let i = 0; i < n && p + i < b.length; i++) { ${stop} s += String.fromCharCode(b[p + i]); }
+      return s;
+    }
+    function list(b, p, n) {
+      const flags = b[p], count = b[p + 1] | (b[p + 2] << 8) | (b[p + 3] << 16);
+      if (${check}) throw new Error('count past the end');
+      return new Array(count).fill(0);
+    }
+    function point(b, p) { return { x: b[p], y: b[p + 1] }; }
+    exports.parse = function (b) {
+      if (!(b instanceof Uint8Array)) b = Buffer.from(String(b));
+      const out = [];
+      for (let p = 0; p + 2 <= b.length;) {
+        const type = b[p], n = b[p + 1];
+        out.push(type === 1 ? text(b, p + 2, n) : type === 2 ? list(b, p + 2, n) : type === 3 ? point(b, p + 2) : null);
+        p += 2 + n;
+      }
+      return out;
+    };`;
+  const before = make('1.0.0', src('count > n', ''));
+  const now = make('1.1.0', src('!(flags & 0x20) && count > n', 'if (b[p + i] === 0) break;'));
+  const out = path.join(base, 'versions-out');
+  const found = new Set(fuzz(['--auto', now, '--changed', before, '--time', '90', '--until', 'memory,changed'], out));
+  assert.ok(found.has('memory'), [...found].join(' '));
+  assert.ok(found.has('changed'), [...found].join(' '));
+  const c = JSON.parse(fs.readFileSync(path.join(out, 'changed.json'), 'utf8'));
+  assert.deepStrictEqual(c.versions, [{ name: 'recs', now: '1.1.0', before: '1.0.0' }]);
+  assert.ok(c.places.length >= 2 && c.places.some((p) => p.run), JSON.stringify(c.places));
+  assert.ok(!c.places.some((p) => p.fn === 'point'));
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /## What changed/);
+});

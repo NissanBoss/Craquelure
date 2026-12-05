@@ -1,0 +1,61 @@
+name: Craquelure
+description: Fuzz a JavaScript package for logic and security bugs, and fail the build on a finding that is not in reported.txt.
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  package:
+    description: Package folder to fuzz without a harness (--auto).
+    default: .
+  target:
+    description: A harness file to fuzz instead of the package.
+    default: ''
+  time:
+    description: Seconds of fuzzing.
+    default: '120'
+  args:
+    description: More command line options, as you would type them.
+    default: ''
+  node-version:
+    description: Node version to set up first; leave empty to use the one on the runner (22 or newer).
+    default: ''
+  sarif:
+    description: Upload report.sarif to code scanning (needs security-events write).
+    default: 'true'
+
+outputs:
+  out:
+    description: Folder with the findings, the corpus, report.md and report.sarif.
+    value: ${{ steps.fuzz.outputs.out }}
+
+runs:
+  using: composite
+  steps:
+    - if: inputs.node-version != ''
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+    - uses: actions/cache@v4
+      with:
+        path: fuzz-out/craquelure
+        key: craquelure-${{ runner.os }}-${{ github.sha }}
+        restore-keys: craquelure-${{ runner.os }}-
+    - id: fuzz
+      shell: bash
+      env:
+        CQ_PACKAGE: ${{ inputs.package }}
+        CQ_TARGET: ${{ inputs.target }}
+        CQ_TIME: ${{ inputs.time }}
+        CQ_ARGS: ${{ inputs.args }}
+      run: |
+        major=$(node -p 'process.versions.node.split(".")[0]')
+        if [ "$major" -lt 22 ]; then echo "::error::Craquelure needs Node 22 or newer, the runner has $(node -v); set node-version"; exit 2; fi
+        echo "out=fuzz-out/craquelure" >> "$GITHUB_OUTPUT"
+        if [ -n "$CQ_TARGET" ]; then what=("$CQ_TARGET"); else what=(--auto "$CQ_PACKAGE"); fi
+        node "$GITHUB_ACTION_PATH/fuzz.js" "${what[@]}" --ci --time "$CQ_TIME" -o fuzz-out/craquelure $CQ_ARGS
+    - if: always() && inputs.sarif == 'true' && hashFiles('fuzz-out/craquelure/report.sarif') != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: fuzz-out/craquelure/report.sarif
+        category: craquelure

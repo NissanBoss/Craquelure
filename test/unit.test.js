@@ -1,0 +1,471 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const path = require('path');
+const probe = require('../lib/probe');
+const { instrument, Table } = require('../lib/instrument');
+const detect = require('../lib/detect');
+const oracle = require('../lib/oracles');
+const guided = require('../lib/guided');
+const { generate, pumps } = require('../lib/regexgen');
+const { makeRng } = require('../lib/rng');
+const { Mutator } = require('../lib/mutate');
+const report = require('../lib/report');
+
+probe.install();
+const { K } = probe;
+
+function both(body) {
+  const src = `return (function () {${body}})()`;
+  const table = new Table();
+  const text = instrument(src, 'x.js', table);
+  K.sites = table.sites;
+  K.cases = table.cases;
+  return { plain: new Function(src)(), inst: new Function(text)(), table, text };
+}
+
+test('instrumented code gives the same answers', () => {
+  const bodies = [
+    'let s = 0; for (let i = 0; i < 10; i++) if (i % 2) s += i; else s -= 1; return s;',
+    'let i = 0; do i++; while (i < 5); return i;',
+    'let i = 0; while (i < 7) i += 2; return i;',
+    'const f = (a, b = a ? 1 : 2) => a && b || 3; return [f(0), f(1), f(1, 0)];',
+    'const o = {}; for (const k in { a: 1, b: 2 }) o[k] = k === "a" ? 1 : 2; return o;',
+    'switch ("x" + 1) { case "x1": return 1; default: return 2; }',
+    'if (1) if (0) return 1; else return 2; return 3;',
+    'try { throw new Error("q") } catch (e) { return e.message } finally { }',
+    'lab: for (const a of [1, 2, 3]) { for (const b of [1, 2]) { if (a === 2) continue lab; if (b == 2) break; } } return 4;',
+    'return [1, 2, 3].map((x) => x > 1 ? { v: x } : null);',
+    'class A { #p = 1; has(o) { return #p in o; } get v() { return this.#p; } } const a = new A(); return [a.has(a), a.v];',
+    'const a = [3, 1, 2]; a.sort((x, y) => (x, x - y)); return [a, new Array(3).length, new Array(1, 2)];',
+    'function f() { "use strict"; return this === undefined; } return f();',
+    'return eval("1+1") + Function("a", "return a")(3);',
+    'const r = []; for (let i = 0, n = 3; i < n; i++) r.push(() => i); return r.map((f) => f());',
+    'let x = null; x ??= 5; x ||= 6; return x /* === */ === 5 ? "y" : "n";',
+    'return `${1 < 2 ? `${3}` : 4}`;',
+    'async function f() { for await (const x of [1]) return x; } return typeof f().then;',
+  ];
+  for (const b of bodies) {
+    const r = both(b);
+    assert.deepStrictEqual(r.inst, r.plain, b);
+    assert.strictEqual(r.text.split('\n').length, 1, 'no newline may be added');
+  }
+});
+
+test('a loop that never ends is stopped from inside', () => {
+  const { text } = (() => { const t = new Table(); return { text: instrument('while (true) { try { f(); } catch (e) {} }', 'x.js', t) }; })();
+  probe.counts.fill(0);
+  probe.begin(30);
+  assert.throws(() => new Function('f', text)(() => {}), /stopped by the fuzzer/);
+  K.active = false;
+  assert.strictEqual(K.hits[0].cat, 'hang');
+});
+
+test('an absurd allocation is stopped before it happens', () => {
+  const table = new Table();
+  const text = instrument('return new Float64Array(n).length', 'x.js', table);
+  K.sites = table.sites;
+  K.warn = 1e6;
+  K.cap = 2e6;
+  probe.begin(1000);
+  assert.throws(() => new Function('n', text)(2 ** 31), /allocation failed/);
+  K.active = false;
+  assert.strictEqual(K.hits[0].cat, 'memory');
+});
+
+test('comparisons are logged with both operands', () => {
+  const text = instrument('return a === "MAGIC" || b > 513', 'x.js', new Table());
+  probe.startLog();
+  new Function('a', 'b', text)('input', 7);
+  const pairs = probe.stopLog();
+  assert.ok(pairs.some(([x, y]) => x === 'input' && y === 'MAGIC'));
+  assert.ok(pairs.some(([x, y]) => x === 7 && y === 513));
+});
+
+test('operand replacement writes the wanted value over the old one', () => {
+  const bytes = Uint8Array.from([1, 2, 0, 7, 0, 9]);
+  const out = guided.replacements(bytes, [[7, 513]]).map((x) => Buffer.from(x).toString('hex'));
+  assert.ok(out.includes('010200010209'), 'u16 big endian');
+  const text = guided.replacements(Buffer.from('k=input'), [['input', 'MAGIC']]).map((x) => Buffer.from(x).toString());
+  assert.ok(text.includes('k=MAGIC'));
+});
+
+test('shell position, not presence', () => {
+  const bad = ['convert a;fzcanary;', 'x $(fzcanary)', 'x "`fzcanary`"', 'x\nfzcanary', 'fzcanary -v', "x '';fzcanary", 'x "a" && fzcanary'];
+  const good = ["x 'a;fzcanary'", 'x "a;fzcanary"', 'x a\\;fzcanary', 'x fzcanary', "x '$(fzcanary)'", 'x \\$(echo'];
+  for (const c of bad) assert.ok(detect.shellInjected(c), c);
+  for (const c of good) assert.ok(!detect.shellInjected(c), c);
+});
+
+test('cmd.exe reads quotes its own way', () => {
+  for (const c of ["x 'a&fzcanary&'", 'x a & fzcanary', 'x "a" | fzcanary', 'x "\\"&fzcanary"']) assert.ok(detect.cmdInjected(c), c);
+  for (const c of ['x "a&fzcanary"', 'x a^&fzcanary', 'x fzcanary', "x '$(fzcanary)'", 'x \\"&fzcanary']) assert.ok(!detect.cmdInjected(c), c);
+});
+
+test('what was reported already is recognised across versions', () => {
+  const fs = require('fs');
+  const file = path.join(require('os').tmpdir(), `fz-reported-${process.pid}.txt`);
+  fs.writeFileSync(file, '# note\n@a/lib | hang | decodeAll | sent\n');
+  const list = report.reported(file);
+  fs.unlinkSync(file);
+  const f = { category: 'hang', signature: 'hang @ index.cjs:261', stack: '    at In.decodeAll (<@a/lib>/index.cjs:261:1)', packages: ['@a/lib@5.0.1'] };
+  assert.strictEqual(report.already(list, f), 'sent');
+  assert.strictEqual(report.already(list, { ...f, packages: ['b@5.0.1'] }), undefined);
+  assert.strictEqual(report.already(list, { ...f, category: 'stack' }), undefined);
+});
+
+test('code position, not presence', () => {
+  for (const c of ['fzcanary()', 'var a = ""+fzcanary()+""', 'x[fzcanary]', '`${fzcanary()}`']) assert.ok(detect.codeInjected(c), c);
+  for (const c of ['"fzcanary()"', 'a.fzcanary', '({ fzcanary: 1 })', '// fzcanary()', 'fzcanary(((']) assert.ok(!detect.codeInjected(c), c);
+});
+
+test('paths count only when they leave the root', () => {
+  const root = path.resolve('some', 'root');
+  assert.ok(detect.pathEscapes('../fzcanary', root));
+  assert.ok(detect.pathEscapes(path.join(root, '..', 'fzcanary'), root));
+  assert.ok(detect.pathEscapes(path.join(root + '2', 'fzcanary'), root));
+  assert.ok(!detect.pathEscapes('a/fzcanary', root));
+  assert.ok(!detect.pathEscapes('a/../fzcanary', root));
+  assert.ok(!detect.pathEscapes('../other', root));
+});
+
+test('a prototype from the input is told from an honest one', () => {
+  const none = new WeakSet();
+  assert.ok(detect.graftedProto({ a: Object.setPrototypeOf({}, { isAdmin: true }) }, none));
+  class Point { constructor() { this.x = 1; } }
+  for (const v of [{}, [], Object.create(null), new Point(), new Map([['a', {}]]), { d: new Date(), b: Buffer.alloc(1) }]) assert.strictEqual(detect.graftedProto(v, none), null);
+});
+
+test('rejections are not bugs and bugs are not rejections', () => {
+  const c = (e, g) => oracle.classify(e, g);
+  assert.strictEqual(c(new RangeError('Maximum call stack size exceeded')), 'stack');
+  assert.strictEqual(c(new RangeError('Invalid array length')), 'alloc');
+  assert.strictEqual(c(new RangeError('Invalid typed array length: 12')), 'throw');
+  assert.strictEqual(c(new RangeError('Invalid typed array length: 4000000000')), 'alloc');
+  assert.strictEqual(c(new RangeError('Invalid typed array length: 4000000000'), true), 'throw');
+  assert.strictEqual(c(new TypeError("Cannot read properties of undefined (reading 'x')")), 'internal');
+  assert.strictEqual(c(new TypeError('expected a string')), 'throw');
+});
+
+test('one recursive bug, one signature', () => {
+  const at = (lines) => ({ constructor: RangeError, message: 'Maximum call stack size exceeded', stack: 'RangeError: x\n' + lines.map((l) => `    at ${l[0]} (/lib/a.js:${l[1]}:1)`).join('\n') });
+  const sig = (lines) => oracle.signature(at(lines), () => true, { recursion: true });
+  const deep = (k) => Array.from({ length: 24 }, (_, i) => (i + k) % 2 ? ['decode', 10 + k] : ['item', 20 + k]);
+  assert.strictEqual(sig(deep(0)), sig(deep(1)));
+});
+
+test('pollution is seen and undone', () => {
+  const snap = oracle.snapshot();
+  Object.prototype.fz = 1;
+  Object.defineProperty(Object, 'hidden', { value: 1, configurable: true });
+  const d = oracle.diff(snap);
+  oracle.restore(snap, d);
+  assert.deepStrictEqual(d.map((x) => x.where).sort(), ['Object', 'Object.prototype']);
+  assert.strictEqual({}.fz, undefined);
+  assert.strictEqual(oracle.diff(snap).length, 0);
+});
+
+test('growth needs both size and agreement', () => {
+  const runs = (f) => [1024, 2048, 4096, 8192, 16384].map((len) => ({ len, ms: f(len), total: 0, hot: '' }));
+  assert.ok(guided.growth(runs((n) => n * n / 1e6)).exponent > 1.9);
+  assert.strictEqual(guided.growth(runs((n) => n / 100)), null);
+  assert.strictEqual(guided.growth(runs((n) => n * n / 1e9)), null, 'quadratic but too small to matter');
+});
+
+test('strings made from a regex match it', () => {
+  const r = makeRng(1);
+  for (const re of [/^#EXTINF:([0-9.]*)?,/, /(\d{4})-(\d\d)/, /^[a-z_$][\w$]*=/i, /<(a|b|script)[^>]*>/]) {
+    const out = generate(re.source, r, 5);
+    assert.ok(out.length && out.every((s) => re.test(s)), String(re));
+  }
+  assert.ok(pumps('^(a+)+$', r).some(([, u]) => /^a+$/.test(u)));
+});
+
+test('resize keeps a length field true', () => {
+  const m = new Mutator(makeRng(3), { user: [], auto: [] }, 4096);
+  const resize = require('../lib/mutate').OPS.find(([n]) => n === 'resize')[1];
+  let kept = 0;
+  for (let i = 0; i < 300; i++) {
+    const a = [4, 1, 2, 3, 4];
+    if (resize(a, { r: m.r, m }) && a[0] === a.length - 1 && a.length > 5) kept++;
+  }
+  assert.ok(kept > 20, `${kept} of 300`);
+});
+
+test('nothing in a report says where it was found', () => {
+  const dir = path.join(path.sep, 'home', 'someone', 'clones', 'lib');
+  const text = report.tidy(`at f (${path.join(dir, 'src', 'a.js')}:1:2)\nat g (/home/someone/other/b.js:3:4)`, [{ dir, name: 'lib' }]);
+  assert.ok(!/someone/.test(text), text);
+  assert.match(text, /<lib>\/src\/a\.js:1:2/);
+  assert.strictEqual(report.tidy('    at f (<@a/lib>/index.cjs:2:1)', []), '    at f (<@a/lib>/index.cjs:2:1)');
+  const own = path.join(__dirname, '..', 'targets', 'example.js');
+  const code = report.tidy(`require(${JSON.stringify(own)})`, [], true, path.join(__dirname, '..', 'fuzz-out', 'x', 'findings', 'y'));
+  assert.strictEqual(code, 'require("../../../../targets/example.js")');
+  assert.strictEqual(report.frames('Error: here\n    at f (<fuzz>/lib/probe.js:1:1)\n    at g (<lib>/a.js:1:1)\n    at h (node:internal/x:1:1)'), '    at g (<lib>/a.js:1:1)');
+});
+
+test('SQL outside of strings and comments', () => {
+  const { sqlInjected } = require('../lib/stubs');
+  for (const q of ["SELECT '' OR fzcanary--'", 'SELECT 1; fzcanary', "SELECT 'a\\'' OR fzcanary"]) assert.ok(sqlInjected(q), q);
+  for (const q of ["SELECT 'fzcanary'", "SELECT 'it''s fzcanary'", 'SELECT `fzcanary`', 'SELECT 1 -- fzcanary', "SELECT 'a\\' OR fzcanary'"]) assert.ok(!sqlInjected(q), q);
+});
+
+test('the ways to write one address', () => {
+  const { address } = require('../lib/semantic');
+  for (const s of ['0x7f.1', '0177.0.0.1', '127.1', '2130706433', '::ffff:127.0.0.1', '::ffff:7f00:1']) assert.strictEqual(address(s), '127.0.0.1', s);
+  for (const s of ['localhost', 'a.b', '', '999.1.1.1', ' 127.0.0.1']) assert.strictEqual(address(s), null, s);
+});
+
+test('only the rules a name calls for', () => {
+  const { rulesFor } = require('../lib/semantic');
+  const names = (p, f) => rulesFor(p, f).map((x) => x.name);
+  assert.deepStrictEqual(names('lodash', 'escapeRegExp'), ['regexpEscape']);
+  assert.deepStrictEqual(names('shell-escape', 'default'), ['shellQuote']);
+  assert.deepStrictEqual(names('he', 'unescape'), []);
+  assert.deepStrictEqual(names('hjson', 'parse'), []);
+  assert.ok(names('validator', 'isEmail').includes('oneLine'));
+  assert.ok(names('ip', 'isPrivate').includes('samePlace'));
+});
+
+test('a request the way a middleware sees it', async () => {
+  const web = require('../lib/web');
+  const out = await web.call((req, res) => { res.setHeader('X-A', req.headers.a); res.end(req.url); }, Buffer.from('GET /p HTTP/1.1\nA: b\n\n'));
+  assert.deepStrictEqual([out.status, out.headers['x-a'], out.body], [200, 'b', '/p']);
+  assert.ok(web.takesRequest((req, res, next) => {}));
+  assert.ok(!web.takesRequest((text, opts) => {}));
+});
+
+test('paths that leave the machine', () => {
+  const { remote } = require('../lib/detect');
+  for (const p of ['//host/share', '\\\\host\\share\\f', '\\\\.\\pipe\\x', 'CON', 'a/con.txt', 'nul:']) assert.ok(remote(p), p);
+  for (const p of ['/a/b', 'a//b', './con/x', 'console.txt', 'C:\\a\\b', '../x']) assert.ok(!remote(p), p);
+});
+
+test('a program is read the way it is written down', () => {
+  const q = require('../lib/sequence');
+  const steps = q.parse(Buffer.from('set a\t{"b":1}\nnot a name!\nend\npush %x\x1cy\t$0\t@\t&peek'));
+  assert.deepStrictEqual(steps.map((s) => s.name), ['set', 'not', 'end', 'push']);
+  assert.deepStrictEqual(steps[3].args.map((a) => a.kind), ['bytes', 'back', 'self', 'cb']);
+  assert.strictEqual(steps[3].args[0].v.toString(), 'x\ny');
+  const log = [];
+  const o = { peek: () => log.push('peek'), set: (k, v) => { log.push(k, v.b); return o; }, end: () => { throw new Error('closed'); }, push: (b, r, me, f) => { log.push(String(b), r, me === o); f(); return 'done'; } };
+  const out = q.play(o, steps, () => () => {});
+  assert.deepStrictEqual([...out], ['this', undefined, undefined, 'done']);
+  assert.deepStrictEqual(log, ['a', 1, 'x\ny', 'this', true, 'peek']);
+  assert.ok(!Object.keys(out).includes('object'));
+  new (require('vm').Script)(`async () => { let o; ${q.source(Buffer.from('set a\t{"b":1}\npush %x\t$0\t@\t&end'))} }`);
+});
+
+test('a word of ours in every text, and only there', () => {
+  const q = require('../lib/sequence');
+  const [s] = q.marked(q.parse(Buffer.from('set a\t{"b":["c",1]}\t7\t%z')), '#');
+  assert.deepStrictEqual(s.args.map((a) => Buffer.isBuffer(a.v) ? a.v.toString() : a.v), ['a#', { b: ['c#', 1] }, 7, 'z#']);
+});
+
+test('the bytes that reach a function are found through what decodes them', async () => {
+  const { follow, put } = require('../lib/follow');
+  const shell = (decode) => async (b) => { try { return [{ kind: 'shell', sink: 'exec', text: `id ${decode(Buffer.from(b).toString())}` }]; } catch (e) { return []; } };
+  const got = async (input, decode) => {
+    const { inputs, sinks } = await follow(new Uint8Array(Buffer.from(input)), shell(decode), Date.now() + 5000);
+    return sinks.length ? inputs.map((b) => { try { return decode(Buffer.from(b).toString()); } catch (e) { return ''; } }) : [];
+  };
+  const base64 = (s) => Buffer.from(s, 'base64').toString();
+  for (const [input, decode] of [
+    ['abcd', base64], ['a=616263', (s) => Buffer.from(s.slice(2), 'hex').toString()], ['x=abc', (s) => s.slice(2).split('').reverse().join('')],
+    ['{"a":"b"}', (s) => JSON.parse(s).a], [Buffer.from('{"a":"b"}').toString('base64'), (s) => JSON.parse(base64(s)).a],
+    ['q=abc', (s) => decodeURIComponent(decodeURIComponent(s.slice(2)))],
+  ]) assert.ok((await got(input, decode)).includes(';fzcanary;'), input);
+  assert.deepStrictEqual(await got('abc', () => 'fixed'), []);
+  assert.deepStrictEqual([...put(Uint8Array.from([0x61, 0x61, 1]), [1, 2], 'bcd')], [0x63, 0x62, 0x63, 0x64, 1]);
+});
+
+test('pieces of a format, without knowing which', () => {
+  const { pieces } = require('../lib/shape');
+  const got = (s) => [...pieces(new Uint8Array(Buffer.from(s)))].map(([k, a, b]) => `${k}=${s.slice(a, b)}`);
+  assert.deepStrictEqual(got('[a]\nx = [1, {y: "]"}]'), ['b91=[a]', 'l0|[a=[a]', 'v=[1, {y: "]"}]', 'b91=[1, {y: "]"}]', 'b123={y: "]"}', 'v="]"', 'b34="]"', 'l0|x=x = [1, {y: "]"}]']);
+  assert.ok(got('<a b="c"><d>e</d></a>').includes('b60=<d>e</d>'));
+  assert.ok(got('#EXT-X-KEY:METHOD=AES').includes('l0|#EXT-X-KEY=#EXT-X-KEY:METHOD=AES'));
+});
+
+test('a line from one sample goes into another', () => {
+  const { Mutator } = require('../lib/mutate');
+  const examples = ['[x]\nmode = "fast"\n', '[y]\nsize = [1, [2]]\n'].map((s) => new Uint8Array(Buffer.from(s)));
+  const m = new Mutator(makeRng(1), { user: [], auto: [], examples }, 4096);
+  const corpus = { entries: [{ bytes: examples[0], mode: 'p' }], other: () => null };
+  const shape = require('../lib/mutate').OPS.find((o) => o[0] === 'shape')[1];
+  let both = 0;
+  for (let i = 0; i < 2000; i++) {
+    const a = Array.from(examples[0]);
+    shape(a, { r: m.r, m, corpus });
+    if (/^\[x\]\n(.*\n)*size = \[1, \[2\]\]$/m.test(Buffer.from(a).toString())) both++;
+  }
+  assert.ok(both > 20, `${both}`);
+});
+
+test('what changed between two versions, as counters of the new one', () => {
+  const { changedLines, map } = require('../lib/changed');
+  assert.deepStrictEqual([...changedLines(['a', 'b', 'c'], ['a', 'x', 'c'])], [1]);
+  assert.deepStrictEqual([...changedLines(['a', 'b', 'c'], ['z', 'a', 'b', 'c'])], [0]);
+  assert.deepStrictEqual([...changedLines(['a', 'if (x) throw e', 'b'], ['a', 'b'])], [1]);
+
+  const fs = require('fs');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-changed-'));
+  const put = (v, src) => {
+    fs.mkdirSync(path.join(dir, v));
+    fs.writeFileSync(path.join(dir, v, 'package.json'), JSON.stringify({ name: 'twice', version: v }));
+    fs.writeFileSync(path.join(dir, v, 'index.js'), src);
+    return path.join(dir, v, 'index.js');
+  };
+  const body = (check) => [
+    'function size(b) {',
+    '  const n = b[0];',
+    `  if (${check}) throw new Error('too big');`,
+    '  return n;',
+    '}',
+    'function read(b) { if (b.length) return size(b); return 0; }',
+    'function other(b) { return b.length > 3 ? 1 : 2; }',
+    'exports.read = read; exports.other = other;',
+  ].join('\n');
+  put('1.0.0', body('n > b.length'));
+  const now = put('2.0.0', body('n > b.length && b[1] !== 7'));
+  try {
+    const table = new Table();
+    instrument(fs.readFileSync(now, 'utf8'), now, table);
+    const m = map(path.join(dir, '1.0.0'), new Map([[now, table.files[0].starts]]));
+    assert.deepStrictEqual(m.blocks.map((b) => [b.fn, b.line]).sort(), [['size', 1], ['size', 3]]);
+    assert.deepStrictEqual(m.roots.map((r) => [r.version, r.oldVersion]), [['2.0.0', '1.0.0']]);
+    const dist = new Map(m.files[now].watch.map(([i, d]) => [table.files[0].starts[i], d]));
+    const src = fs.readFileSync(now, 'utf8');
+    const at = (fn) => dist.get(src.indexOf('{', src.indexOf(`function ${fn}(`)));
+    assert.strictEqual(at('size'), 1);
+    assert.strictEqual(at('read'), 2);
+    assert.strictEqual(at('other'), undefined);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the old version loads as the old version, next to the new one', async () => {
+  const { loadOld } = require('../lib/changed');
+  const fs = require('fs');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-old-'));
+  try {
+    for (const v of ['1', '2']) {
+      fs.mkdirSync(path.join(dir, v));
+      fs.writeFileSync(path.join(dir, v, 'package.json'), JSON.stringify({ name: 'which', version: v }));
+      fs.writeFileSync(path.join(dir, v, 'index.js'), `exports.v = ${v};`);
+    }
+    const target = path.join(dir, 'target.js');
+    fs.writeFileSync(target, `const path = require('path');
+      let lib;
+      module.exports = { setup() { lib = require(path.join(__dirname, '2', 'index.js')); }, run() { return lib.v; } };`);
+    const now = require(target);
+    now.setup();
+    const old = await loadOld(target, [{ now: path.join(dir, '2'), old: path.join(dir, '1') }]);
+    assert.deepStrictEqual([now.run(), old.run()], [2, 1]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a hang before the first input of a shorter batch still names its mode', async () => {
+  const { Runner } = require('../lib/runner');
+  const r = new Runner({ soft: 20, timeout: 100 }, null, () => true);
+  r.w = { postMessage() {}, terminate: async () => {} };
+  r.beat = new Int32Array(new SharedArrayBuffer(16));
+  r.beat[0] = 9;
+  r.beat[3] = -1;
+  r.cur = new Uint8Array(16);
+  const out = await r.batch([{ bytes: new Uint8Array([1]), mode: 'parse|str' }]);
+  assert.strictEqual(out.cat, 'hang');
+  assert.strictEqual(out.sig, 'hang (parse|str)');
+});
+
+test('two readers that only differ in how they hold the same value agree', () => {
+  const { difference } = require('../lib/alike');
+  class Tag { constructor(tag, value) { this.tag = tag; this.value = value; } }
+  class Tagged { constructor(tag, contents) { this.tag = tag; this.contents = contents; } }
+  const same = [
+    [Buffer.from('ab'), new Uint8Array([97, 98])],
+    [new Map([['a', 1], [2, new Map([['x', 3n]])]]), { a: 1, 2: { x: 3 } }],
+    [2n ** 64n, 2 ** 64],
+    [new Tag(1, 5), new Date(5000)],
+    [new Tag(32, 'u'), new Tagged(32, 'u')],
+    [[Buffer.from('x'), new Set([1])], [new Uint8Array([120]), [1]]],
+  ];
+  for (const [a, b] of same) assert.strictEqual(difference(a, b, 0, true), null);
+  const apart = [
+    [Buffer.from('ab'), new Uint8Array([97, 99])],
+    [2n ** 64n - 1n, 2 ** 64],
+    [new Tag(32, 'u'), new Tagged(33, 'u')],
+    [new Tag(32, 'u'), new Tagged(32, 'v')],
+    [new Float32Array([1]), new Uint8Array([0, 0, 128, 63])],
+  ];
+  for (const [a, b] of apart) assert.ok(difference(a, b, 0, true), `${a} and ${b}`);
+  assert.ok(difference(Buffer.from('ab'), new Uint8Array([97, 98]), 0, false));
+});
+
+test('a package folder with only exports opens by its path, and a missing one says so', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const packages = require('../lib/packages');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-pkg-'));
+  try {
+    const at = path.join(dir, 'node_modules', 'onlyexp');
+    fs.mkdirSync(at, { recursive: true });
+    fs.writeFileSync(path.join(at, 'package.json'), JSON.stringify({ name: 'onlyexp', exports: { '.': { require: './lib/main.cjs' } } }));
+    fs.mkdirSync(path.join(at, 'lib'));
+    fs.writeFileSync(path.join(at, 'lib', 'main.cjs'), 'exports.ok = 1;');
+    assert.throws(() => require(at));
+    packages.openDirs();
+    assert.strictEqual(require(at).ok, 1);
+    const gone = path.join(dir, 'node_modules', 'nothere');
+    let err = null;
+    try { require(gone); } catch (e) { err = e; }
+    assert.deepStrictEqual(packages.missingName(err), { name: gone, path: true, pkg: 'nothere', installed: false });
+    assert.deepStrictEqual(packages.missingName(new Error("Cannot find module 'left-pad'")), { name: 'left-pad', installed: false });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hangs in encoders and debugging aids are kept apart from what reads input', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-aside-'));
+  try {
+    const put = (id, info) => { fs.mkdirSync(path.join(dir, 'findings', id), { recursive: true }); fs.writeFileSync(path.join(dir, 'findings', id, 'info.json'), JSON.stringify({ reproduces: 'clean', minLength: 3, hex: '616263', ...info })); };
+    put('hang-1', { category: 'hang', signature: 'hang @ a', mode: 'Encoder#encode|json' });
+    put('hang-2', { category: 'hang', signature: 'hang @ b', mode: 'decode|str' });
+    put('complexity-3', { category: 'complexity', signature: 'complexity @ c', mode: 'comment|str' });
+    const text = fs.readFileSync(report.write(dir), 'utf8');
+    assert.match(text, /1 worth a closer look/);
+    assert.match(text, /## 1\. [^\n]+\n\n- id: hang-2/);
+    assert.match(text, /reach: encode turns values/);
+    assert.match(text, /reach: comment is a debugging aid/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('declaration files give constructor options, argument lists and words', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const typed = require('../lib/types');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-dts-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'index.d.ts'), [
+      '/** a comment with { braces } */',
+      "export interface Options { format: 'csv' | 'tsv'; depth?: number; onRow?: (row: string[]) => void }",
+      'export declare class Reader<T = any> extends Base { constructor(options: Options); read(text: string): T[]; }',
+      'declare class Base { reset(): void; }',
+      "export declare function decode(data: Uint8Array, opts?: Partial<More> & { mode?: 'fast' | 'safe' }): unknown;",
+      'interface More { maxDepth: number }',
+      'export declare const helpers: { parse(s: string, level: 1 | 2): object };',
+    ].join('\n'));
+    const types = typed.read(dir, {});
+    const ctor = typed.argLists(typed.ctorOf(types, 'Reader'), types);
+    assert.deepStrictEqual(ctor[0], [{ format: 'csv', depth: 1, onRow: null }]);
+    assert.ok(ctor.some((a) => a[0].format === 'tsv'));
+    assert.deepStrictEqual(types.classes.get('Reader').methods.map((m) => m.key), ['read', 'reset']);
+    const decode = typed.argLists(typed.forName(types, 'decode|args'), types);
+    assert.deepStrictEqual(decode[0], [[1, 2, 3], { maxDepth: 1, mode: 'fast' }]);
+    assert.ok(decode.some((a) => a[1] && a[1].mode === 'safe'));
+    assert.deepStrictEqual(typed.argLists(typed.forName(types, 'helpers.parse|args'), types).map((a) => a[1]), [1, 1, 2]);
+    for (const w of ['format', 'csv', 'tsv', 'mode', 'fast', 'safe', 'maxDepth']) assert.ok(typed.words(types).includes(w), w);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
