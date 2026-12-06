@@ -1,4 +1,4 @@
-name: Craquelure
+name: Craquelure Fuzzer
 description: Fuzz a JavaScript package for logic and security bugs, and fail the build on a finding that is not in reported.txt.
 branding:
   icon: shield
