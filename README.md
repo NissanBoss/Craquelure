@@ -208,7 +208,7 @@ change nobody ran is not an audited change.
 | `leftover`  | the result carries bytes of the call before: a scratch buffer reused without clearing |
 | `complexity`| the cost grows faster than the length and would pass a second at 100 KB; measured by doubling it, with the exponent and the line |
 | `growth`    | the same, but under a second at 100 KB: weak |
-| `hang`      | a loop that does not end, with its line |
+| `hang`      | a loop that does not end, or one that counts to a number the input sets, with its line |
 | `memory`    | an allocation above `--mem-warn`, stopped before it happens |
 | `leak`      | memory never released with the same input repeated, measured after collection, round after round |
 | `exit`      | the input makes the library end the process |
@@ -356,7 +356,7 @@ report.sarif   the same findings for GitHub code scanning
 findings/<category>-<hash>/
   min.bin      minimized input
   input.bin    original input
-  info.json    signature, message, stack, mode, whether it reproduces, seed, where it is decided
+  info.json    signature, message, stack, place in the original source, mode, whether it reproduces, seed, where it is decided
   repro.mjs    standalone script for the maintainer
 findings.log   one line per unique finding
 throws.log     one line per distinct exception
@@ -381,7 +381,22 @@ through that mode, it says `shut`, not `gone`: it was not really tested.
 Findings are grouped by the failing line and the functions that lead to it. A
 recursion counts as one wherever it enters, and a hang counts one per loop,
 whoever calls it: what the loop lacks is a bound, and it is the same for all.
-With `sourceMaps: true` stacks are shown in the original sources.
+When the loop compares against a large number, the message gives it and where
+the input holds it: `a loop that counts to 268435456, a uint32 big-endian the
+input sets at byte 72` is a count field read from a file and never checked
+against the bytes that follow, and the report files it as CWE-1284 instead of
+an endless loop. Before, the same finding said only `a loop that does not
+end`, on a line of the bundle, and was easy to walk past. When the package ships a source map, each finding
+also gives its place in the original source (`source` in `info.json`, `in the
+source` in `report.md`). With `sourceMaps: true` the stacks themselves are
+shown in the original sources.
+
+With `--auto`, a finding that comes in only through a name the package README
+never mentions goes to the end of the report, marked as possibly internal. On
+one media parser, 17 of 22 findings came in through a low-level stream class
+that no program hands a file it was given, and the ones worth a closer look
+went from 12 to 1. A package with no README, or one that names none of the
+entry points, is left as it was.
 
 **Mutations.** Bytes, special integers and floats, blocks, crossovers between
 inputs, varints and length fields, including one that changes the content and

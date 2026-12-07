@@ -250,6 +250,24 @@ test('memory that was never written, and a regex that backtracks', { timeout: 10
   finds(['--auto', dir], 'mem-out', ['uninit', 'complexity']);
 });
 
+test('a loop that counts to a number the input sets says where the number is', { timeout: 100000 }, () => {
+  const dir = pkg('counted', `
+    exports.decode = (b) => {
+      const buf = Buffer.from(b);
+      if (buf.length < 8 || buf.toString('latin1', 0, 4) !== 'BOX1') throw new Error('not a box');
+      const n = buf.readUInt32BE(4);
+      let sum = 0;
+      for (let i = 0; i < n; i++) sum += i & 7;
+      return sum;
+    };`);
+  const out = path.join(base, 'counted-out');
+  finds(['--auto', dir], 'counted-out', ['hang']);
+  const id = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('hang-'));
+  const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8'));
+  assert.match(info.message, /^a loop that counts to \d+, a uint32 big-endian the input sets at byte 4$/, said);
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /Loop count taken from the input/);
+});
+
 const CLIMB = `
     const own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
     const scope = { up: (s) => String(s).toUpperCase() };

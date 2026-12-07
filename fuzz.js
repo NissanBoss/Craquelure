@@ -268,6 +268,9 @@ const EXPECT = {
   gadget: 'The first line is what a prototype pollution elsewhere would leave.',
 };
 
+const named = (mode) => mode.split('|')[0].replace(/^new /, '').replace(/\(.*$/, '').split('#')[0] || null;
+const said = (text, name) => new RegExp(`(^|[^\\w$])${name.replace(/[.$]/g, '\\$&')}(?![\\w$])`).test(text);
+
 function reproScript(f, body) {
   const head = [
     `// ${f.cat}: ${f.sig}`,
@@ -654,6 +657,21 @@ class Session {
     return body.split(`'${hex(f.min)}'`).join(`'${hex(f.pump.head)}' + '${hex(f.pump.unit)}'.repeat(${f.pump.n}) + '${hex(f.pump.tail)}'`);
   }
 
+  undocumented(mode) {
+    if (!this.o.auto || !mode) return null;
+    if (this.readme === undefined) {
+      this.readme = null;
+      try {
+        const { dir } = require('./lib/auto').locate(this.o.auto);
+        const name = fs.readdirSync(dir).find((x) => /^readme(\.md|\.markdown|\.txt)?$/i.test(x));
+        const text = name ? fs.readFileSync(path.join(dir, name), 'utf8') : '';
+        if (text.length > 1500 && this.modes.some((m) => named(m) && said(text, named(m)))) this.readme = text;
+      } catch (e) {}
+    }
+    const n = named(mode);
+    return this.readme && n && !said(this.readme, n) ? n : null;
+  }
+
   save(f) {
     const id = `${f.cat}-${short(f.key)}`;
     const dir = path.join(this.o.out, 'findings', id);
@@ -661,9 +679,9 @@ class Session {
     fs.writeFileSync(path.join(dir, 'input.bin'), f.input);
     fs.writeFileSync(path.join(dir, 'min.bin'), f.min);
     const info = {
-      category: f.cat, signature: f.sig, reproduces: f.repro, mode: f.mode,
+      category: f.cat, signature: f.sig, reproduces: f.repro, mode: f.mode, undocumented: this.undocumented(f.mode) || undefined,
       length: f.input.length, minLength: f.min.length, ms: f.ms !== undefined ? Math.round(f.ms) : undefined,
-      message: this.tidy(f.msg), stack: report.frames(this.tidy(f.stack)) || undefined, cause: f.why && f.why.length ? f.why : undefined, hex: hex(f.min),
+      message: this.tidy(f.msg), stack: report.frames(this.tidy(f.stack)) || undefined, source: report.original(f.stack) || undefined, cause: f.why && f.why.length ? f.why : undefined, hex: hex(f.min),
       pump: f.pump ? { head: hex(f.pump.head), unit: hex(f.pump.unit), n: f.pump.n, tail: hex(f.pump.tail) } : undefined,
       stubs: this.stubs && this.stubs.length ? this.stubs : undefined,
       packages: this.paths.length ? this.paths.map((x) => `${x.name}@${x.version}`) : undefined,
@@ -690,7 +708,7 @@ class Session {
     const note = { clean: '', warm: '  (only in a warmed-up worker)', no: '  (did not reproduce)', fatal: '  (took the whole process down; not run again)' }[f.repro] + (info.reported ? `  (${info.reported})` : '');
     const rel = path.relative(process.cwd(), dir);
     const shown = rel.startsWith('..') ? dir : rel;
-    this.say(`[${f.cat}] ${f.sig}${note}\n        ${f.min.length} bytes -> ${shown}${f.msg ? '\n        ' + String(f.msg).split('\n')[0].slice(0, 160) : ''}${f.why && f.why.length ? `\n        only when ${f.why[0].where}: ${f.why[0].code.slice(0, 80)}` : ''}`);
+    this.say(`[${f.cat}] ${f.sig}${note}${info.source ? `\n        in ${info.source}` : ''}\n        ${f.min.length} bytes -> ${shown}${f.msg ? '\n        ' + String(f.msg).split('\n')[0].slice(0, 160) : ''}${f.why && f.why.length ? `\n        only when ${f.why[0].where}: ${f.why[0].code.slice(0, 80)}` : ''}`);
   }
 
   nextBatch() {
