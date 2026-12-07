@@ -676,7 +676,7 @@ this one between 3 and 5, most of it start-up. A first run had one seed stuck
 at 138,000 inputs: it was not the target but the mutator, which rescanned deeply
 nested JSON from the start of the line on every mutation.
 
-Tested on Windows with Node 24 and 26, and on Linux with Node 22 and 24.
+Tested in CI on Linux, macOS and Windows with Node 22, 24 and 26.
 
 ## What it does not cover
 
