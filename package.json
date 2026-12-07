@@ -6,10 +6,10 @@
   "author": "NissanBoss",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/NissanBoss/craquelure.git"
+    "url": "git+https://github.com/NissanBoss/Craquelure.git"
   },
-  "homepage": "https://github.com/NissanBoss/craquelure#readme",
-  "bugs": "https://github.com/NissanBoss/craquelure/issues",
+  "homepage": "https://github.com/NissanBoss/Craquelure#readme",
+  "bugs": "https://github.com/NissanBoss/Craquelure/issues",
   "main": "lib/api.js",
   "types": "lib/api.d.ts",
   "bin": {

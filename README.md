@@ -542,7 +542,8 @@ number above is from the second run, with Jazzer's reports judged by the same
 replay.
 
 A harness written by hand for each package would help Jazzer; these numbers are
-what each tool does with no more than the package.
+what each tool does with no more than the package. The scripts are in
+[`bench/secbench`](bench/secbench), to run it again.
 
 Outside the benchmark, an earlier version found bugs in
 [`@colyseus/schema`](https://github.com/colyseus/schema) that were reported to
