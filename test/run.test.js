@@ -89,6 +89,40 @@ test('a class that only builds with its declared options, and a build that fails
   assert.match(JSON.parse(fs.readFileSync(path.join(out, 'findings', dirOf, 'info.json'), 'utf8')).mode, /^Rows\(\{"format":"tsv"/);
 });
 
+const BOXES = (limit) => `
+    const box = (type, inner) => { const b = Buffer.alloc(8); b.writeUInt32BE(8 + inner.length); b.write(type, 4, 'latin1'); return Buffer.concat([b, inner]); };
+    function list(b, at, end, depth) {
+      const out = [];
+      while (at + 8 <= end) {
+        const size = b.readUInt32BE(at), type = b.toString('latin1', at + 4, at + 8);
+        if (size < 8 || at + size > end) throw new RangeError('box overruns its parent');
+        out.push(open(b, type, at, size, depth));
+        at += size;
+      }
+      return out;
+    }
+    function open(b, type, at, size, depth) {
+      if (type !== 'list') return type;
+      ${limit ? "if (depth > 64) throw new RangeError('boxes nested too deep');" : ''}
+      return list(b, at + 8, at + size, depth + 1);
+    }
+    module.exports = {
+      coverage: __filename,
+      seeds() { return [box('list', Buffer.concat([box('head', Buffer.from('abcd')), box('list', Buffer.concat([box('item', Buffer.alloc(4)), box('item', Buffer.alloc(2))])), box('tail', Buffer.alloc(0))]))]; },
+      run(b) { return list(Buffer.from(b), 0, b.length, 0); },
+    };`;
+
+test('boxes nested inside themselves until the stack is gone, and the same parser with a depth limit', { timeout: 200000 }, () => {
+  const deep = path.join(base, 'boxes.js');
+  fs.writeFileSync(deep, BOXES(false));
+  finds([deep], 'boxes-out', ['stack'], 60);
+  const id = fs.readdirSync(path.join(base, 'boxes-out', 'findings')).find((d) => d.startsWith('stack-'));
+  assert.match(JSON.parse(fs.readFileSync(path.join(base, 'boxes-out', 'findings', id, 'info.json'), 'utf8')).message, /nesting the length-prefixed block/);
+  const capped = path.join(base, 'capped.js');
+  fs.writeFileSync(capped, BOXES(true));
+  assert.ok(!fuzz([capped, '--time', '15'], path.join(base, 'capped-out')).includes('stack'), said);
+});
+
 test('a constant no input holds, reached by getting closer', { timeout: 100000 }, () => {
   const file = path.join(base, 'closer.js');
   fs.writeFileSync(file, `

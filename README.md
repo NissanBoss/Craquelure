@@ -386,10 +386,10 @@ the input holds it: `a loop that counts to 268435456, a uint32 big-endian the
 input sets at byte 72` is a count field read from a file and never checked
 against the bytes that follow, and the report files it as CWE-1284 instead of
 an endless loop. Before, the same finding said only `a loop that does not
-end`, on a line of the bundle, and was easy to walk past. When the package ships a source map, each finding
-also gives its place in the original source (`source` in `info.json`, `in the
-source` in `report.md`). With `sourceMaps: true` the stacks themselves are
-shown in the original sources.
+end`, on a line of the bundle, and was easy to walk past. When the package
+ships a source map, each finding also gives its place in the original source
+(`source` in `info.json`, `in the source` in `report.md`). With
+`sourceMaps: true` the stacks themselves are shown in the original sources.
 
 With `--auto`, a finding that comes in only through a name the package README
 never mentions goes to the end of the report, marked as possibly internal. On
@@ -409,6 +409,20 @@ generated from the package's regexes. Separately, a piece of an input is
 repeated until the cost shows: that is where `stack` and `complexity` come
 from. A known hang or allocation is cut off at once, so an easy bug does not eat
 the session.
+
+Repeating a piece cannot reach the recursion of a binary container format: each
+level needs its own correct length, and so does every box around it. So the
+fuzzer also looks in its corpus for length-prefixed blocks that hold a chain of
+others ending exactly where they end (4 or 2 bytes, either byte order, length
+counting its own header or not, a tag of up to 8 bytes after it), which in an
+MP4 finds `moov`, `trak`, `mdia` and the rest without being told what an MP4
+is. It then nests one of them inside itself thousands of times, up to
+`--deep-len`, with every length fixed, and the parents' too. On a planted box
+parser with no depth limit the old version found nothing in a minute with three
+seeds; this one finds the recursion in a second, and the same parser with a
+limit of 64 stays silent. A `memory` finding also says when the size it asked
+for is a number in the input, as a hang does, and when what crossed the limit
+is many small allocations it says so instead of naming the last one.
 
 **Other modes.**
 

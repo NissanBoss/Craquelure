@@ -641,6 +641,7 @@ class Session {
         const d = await this.exec(runner, { bytes: min, mode: it.mode }, { detail: true, timeout });
         if (same(d)) { msg = d.msg || msg; stack = d.stack || stack; also = d.also || also; first = d.first || first; }
       }
+      if (it.note) msg = msg ? `${msg}; ${it.note}` : it.note;
       let why = null;
       if (clean && !costly && this.o.instrument) { try { why = await runner.cause({ bytes: min, mode: it.mode }, r.cat, r.sig); } catch (e) {} }
       this.save({ key, cat: r.cat, sig: r.sig, msg, stack, ms: r.ms, mode: it.mode, input: it.bytes, min, repro, also, why, first });
@@ -854,6 +855,30 @@ class Session {
     }
   }
 
+  async nested(runner) {
+    const t0 = Date.now();
+    runner.nextNest = t0 + 2000;
+    const fits = (m) => !m.includes('|') || /\|(str|buf|u8|ab)$/.test(m);
+    const pool = [...this.corpus.byMode].filter(([m]) => fits(m)).flatMap(([, list]) => list.filter((e) => !e.nested && e.ms <= 20 && e.bytes.length >= 16));
+    if (!pool.length) { runner.nextNest = t0 + 10000; return; }
+    const e = this.rng.pick(pool);
+    e.nested = true;
+    const all = guided.containers(e.bytes);
+    for (let tries = 0; tries < 3 && all.length && !this.stop; tries++) {
+      const box = all.splice(this.rng.int(all.length), 1)[0];
+      const n = guided.nest(e.bytes, box, all.concat(box), this.o.deepLen);
+      if (!n) continue;
+      const it = { bytes: n.bytes, mode: e.mode, ops: [] };
+      const r = await this.exec(runner, it);
+      if (r.cat && !['ok', 'throw', 'known'].includes(r.cat)) {
+        it.note = `reached by nesting the length-prefixed block at byte ${n.at} of a corpus input ${n.depth} deep inside itself, with every length fixed`;
+        await this.handle(it, r, runner, false);
+        break;
+      }
+    }
+    runner.nextNest = Date.now() + Math.max(2000, 10 * (Date.now() - t0));
+  }
+
   async gadget(runner) {
     const t0 = Date.now();
     const items = [...this.corpus.byMode.values()].flatMap((list) => list.filter((e) => e.ms <= 5 && !e.lent).slice(0, 3)).slice(0, 16);
@@ -987,6 +1012,7 @@ class Session {
       if (o.deepLen && Date.now() >= (runner.nextPump || 0)) await this.pump(runner);
       if (o.instrument && Date.now() >= (runner.nextLeak || 0)) await this.leak(runner);
       if (o.auto && this.options.length && Date.now() >= (runner.nextGadget || 0)) await this.gadget(runner);
+      if (o.deepLen && Date.now() >= (runner.nextNest || 0)) await this.nested(runner);
       await this.runBatch(runner, this.nextBatch());
     }
   }
