@@ -922,8 +922,11 @@ class Session {
     this.inflight.add(key);
     try {
       const shrunk = await this.shrinkPump(p, mode, runner);
-      await runner.restart();
-      const again = await this.grows(shrunk, mode, runner);
+      let again = null;
+      for (let i = 0; i < 3 && !again; i++) {
+        await runner.restart();
+        again = await this.grows(shrunk, mode, runner);
+      }
       if (!again) { this.flaky++; return; }
       const last = again.list[again.runs.length - 1];
       const end = again.runs[again.runs.length - 1];
@@ -1030,7 +1033,7 @@ class Session {
     for (const t of info.tokens) auto.push(dict.toBytes(t));
     for (const [src] of info.regexes.slice(0, 400)) for (const t of regexgen.generate(src, this.rng, 2)) auto.push(dict.toBytes(t));
     const texts = this.modes.filter((m) => !m.includes('|') || /\|(str|buf|u8|ab|multi)$/.test(m));
-    const each = info.regexes.slice(0, 200).map(([src]) => regexgen.pumps(src, this.rng).slice(0, 6).flatMap(([head, unit]) => ['!', '', '\n\n'].map((tail) => ({ head: Buffer.from(head), unit: Buffer.from(unit), tail: Buffer.from(tail) }))));
+    const each = info.regexes.slice(0, 200).map(([src]) => regexgen.pumps(src, this.rng).slice(0, 6)).map((list) => ['!', '', '\n\n'].flatMap((tail) => list.map(([head, unit]) => ({ head: Buffer.from(head), unit: Buffer.from(unit), tail: Buffer.from(tail) }))));
     for (let k = 0; this.rePumps.length < 600 && each.some((x) => x.length > k); k++) {
       for (const list of each) if (list[k]) for (const mode of texts) this.rePumps.push({ p: list[k], mode });
     }
