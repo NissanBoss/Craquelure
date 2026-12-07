@@ -53,7 +53,7 @@ test('a careful parser gives no findings', { timeout: 100000 }, () => {
       return out;
     };`);
   const out = path.join(base, 'clean-out');
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10', '--ci'], out), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10', '--ci'], out), [], said);
   const sarif = JSON.parse(fs.readFileSync(path.join(out, 'report.sarif'), 'utf8'));
   assert.deepStrictEqual(sarif.runs[0].results, []);
 });
@@ -170,14 +170,14 @@ test('a shell command built from input, launched from a callback', { timeout: 10
 test('the same wrapper done well is silent', { timeout: 100000 }, () => {
   const dir = pkg('safe', `${WRAPPER}
     module.exports = function convert(name, cb) { execFile('convert', ['--', name], cb); };`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'safe-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'safe-out')), [], said);
 });
 
 test('a function that takes a path or a command may use it', { timeout: 100000 }, () => {
   const dir = pkg('honest', `${WRAPPER}
     exports.read = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { return ''; } };
     exports.run = (command, callback) => exec(command, () => callback());`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'honest-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'honest-out')), [], said);
 });
 
 test('killing its own child, and touching a file it only reads', { timeout: 100000 }, () => {
@@ -200,7 +200,7 @@ test('killing its own child, and touching a file it only reads', { timeout: 1000
       return fs.promises.open(FILE, 'r').then(async (h) => { await h.chmod(0o400); await h.close(); return String(s).length; });
     };
     exports.debug = (s) => { if (String(s).length > 2) inspector.open(0); return String(s).length; };`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'kills-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'kills-out')), [], said);
   const after = fs.statSync(file);
   assert.strictEqual(after.mode, before.mode);
   assert.strictEqual(require('inspector').url(), undefined);
@@ -283,7 +283,7 @@ test('a sandbox the input climbs out of, a variable it reads, and bytes left fro
 
 test('the same three done carefully are silent', { timeout: 100000 }, () => {
   const dir = pkg('climb-safe', `const STRICT = true;${CLIMB}`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'climb-safe-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'climb-safe-out')), [], said);
 });
 
 test('a new key on Object and a slow climb are kept apart from the real thing', { timeout: 200000 }, () => {
@@ -400,7 +400,7 @@ test('honest caches, counters and clocks are not leaks or state', { timeout: 100
       if (!seen.has(s)) { if (seen.size >= 20000) seen.clear(); seen.set(s, { s, parts: s.split(''), pad: new Array(64).fill(0) }); }
       return seen.get(s).s.length;
     };`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '25'], path.join(base, 'tidy-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '25'], path.join(base, 'tidy-out')), [], said);
 });
 
 const node26win = process.platform === 'win32' && Number(process.versions.node.split('.')[0]) >= 26;
@@ -517,7 +517,7 @@ test('objects that are fine in any order', { timeout: 100000 }, () => {
       next() { return this.q.shift(); }
     }
     module.exports = { Table, Upper, Queue, createQueue: () => new Queue() };`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '25'], path.join(base, 'fine-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '25'], path.join(base, 'fine-out')), [], said);
 });
 
 test('a payload that has to be encoded to get there', { timeout: 300000 }, () => {
@@ -545,7 +545,7 @@ test('decoded and then quoted as it should be', { timeout: 100000 }, () => {
     exports.greet = (id) => { const n = Buffer.from(String(id), 'hex').toString(); if (!/^\w+$/.test(n)) throw new Error('bad name'); cp.exec('echo ' + n); return n.length; };
     exports.load = (id) => { const full = path.resolve('files', './' + path.basename(plain(id))); return fs.existsSync(full); };
     exports.evaluate = (t) => new Function('return ' + JSON.stringify(decodeURIComponent(t)))();`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'quoted-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'quoted-out')), [], said);
 });
 
 test('what setup() patches stays patched', { timeout: 100000 }, () => {
@@ -555,7 +555,7 @@ test('what setup() patches stays patched', { timeout: 100000 }, () => {
       setup() { const f = Array.prototype.filter; Array.prototype.filter = function (...a) { if (this.length === 4321) throw Object.assign(new Error('known one'), { mine: true }); return f.apply(this, a); }; },
       known: (e) => !!e.mine,
       run(b) { new Array(4321).filter(Boolean); for (;;); } };`);
-  assert.deepStrictEqual(fuzz([file, '--time', '5'], path.join(base, 'patched-out')), []);
+  assert.deepStrictEqual(fuzz([file, '--time', '5'], path.join(base, 'patched-out')), [], said);
 });
 
 test('a missing dependency is stood in for', { timeout: 200000 }, () => {
@@ -617,7 +617,7 @@ test('the same functions done well are silent', { timeout: 100000 }, () => {
     exports.lookup = async (s) => { str(s); await new Promise((r) => setImmediate(r)); return { got: s }; };
     const defaults = { a: 1 };
     exports.options = (s) => ({ ...defaults, s: str(s) });`);
-  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'sound-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'sound-out')), [], said);
 });
 
 test('a middleware gets requests', { timeout: 200000 }, () => {
@@ -647,7 +647,7 @@ test('another version answers something else', { timeout: 100000 }, () => {
   const a = pkg('newer', "exports.parse = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); return { s: s.trim() }; };");
   const b = pkg('older', "exports.parse = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); if (s.includes('&')) throw new SyntaxError('bad'); return { s: s.trim() }; };");
   finds(['--auto', a, '--against', b], 'against-out', ['diff']);
-  assert.deepStrictEqual(fuzz(['--auto', a, '--against', a, '--time', '6'], path.join(base, 'itself-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', a, '--against', a, '--time', '6'], path.join(base, 'itself-out')), [], said);
 });
 
 test('three packages read one format, and the one alone is named', { timeout: 100000 }, () => {
@@ -703,7 +703,7 @@ test('a codec learned from its own encoder, and a value it writes wrong', { time
       return v;
     };`);
   finds(['--auto', codec(true)], 'codec-bad-out', ['roundtrip'], 120);
-  assert.deepStrictEqual(fuzz(['--auto', codec(false), '--time', '20'], path.join(base, 'codec-good-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', codec(false), '--time', '20'], path.join(base, 'codec-good-out')), [], said);
 });
 
 test('options it reads, and calls its own tests make', { timeout: 200000 }, () => {
@@ -798,7 +798,7 @@ test('checks that Node reads past, and a pollution that reaches a sink', { timeo
   assert.ok(found.includes('guard'), String(found));
   const tight = pkg('guards-tight', `
     exports.safeRedirect = (to) => { if (typeof to !== 'string') throw new TypeError('target must be a string'); let u; try { u = new URL(to, 'https://self.invalid/'); } catch (e) { return '/'; } return u.origin === 'https://self.invalid' && to.startsWith('/') ? to : '/'; };`);
-  assert.deepStrictEqual(fuzz(['--auto', tight, '--time', '15'], path.join(base, 'guards-tight-out')), []);
+  assert.deepStrictEqual(fuzz(['--auto', tight, '--time', '15'], path.join(base, 'guards-tight-out')), [], said);
 
   const chained = pkg('chained', `
     const { execFile } = require('child_process');
