@@ -14,6 +14,7 @@ const packages = require('./lib/packages');
 const instrument = require('./lib/instrument');
 const guided = require('./lib/guided');
 const regexgen = require('./lib/regexgen');
+const { PAYLOADS } = require('./lib/payloads');
 const report = require('./lib/report');
 
 if (!process.env.FUZZ_NO_RELAUNCH) {
@@ -779,6 +780,8 @@ class Session {
   async pumpOnce(runner) {
     const planned = this.rePumps.pop();
     const e = planned ? { mode: planned.mode } : this.toPump.length ? this.toPump.pop() : this.pick();
+    const had = this.findings.size;
+    let promising = false;
     for (let i = 0; i < (planned ? 1 : 4) && !this.stop; i++) {
       const p = planned ? planned.p : guided.pickPump(e.bytes, this.rng, this.mut.token());
       if (!p) continue;
@@ -788,6 +791,7 @@ class Session {
       const r = await runner.measure(list.map((x) => x.bytes), e.mode, this.o.slow);
       this.spend(e.mode, Date.now() - t0);
       if (r.cat) {
+        promising = true;
         const x = list[Math.min(list.length - 1, r.at || 0)];
         await this.handle({ bytes: x.bytes, mode: e.mode, ops: [] }, r, runner, false);
         break;
@@ -799,8 +803,9 @@ class Session {
         await this.handle(x, await this.exec(runner, x), runner, false);
       }
       const g = guided.growth(r.runs);
-      if (g) await this.superlinear(p, e.mode, g, runner);
+      if (g) { promising = true; await this.superlinear(p, e.mode, g, runner); }
     }
+    if (planned && promising && this.findings.size === had && (planned.tries || 0) < 3) this.rePumps.unshift({ ...planned, tries: (planned.tries || 0) + 1 });
   }
 
   async leak(runner) {
@@ -1032,6 +1037,8 @@ class Session {
     this.rePumps.reverse();
     for (const t of info.payloads) user.push(dict.toBytes(t));
     if (o.auto) seeds.splice(0, seeds.length, ...info.seeds.map((x) => item(x, this.modes[0])));
+    const whole = new Set([...PAYLOADS.sandbox, ...PAYLOADS.env]);
+    for (const t of new Set(info.payloads)) if (typeof t === 'string' && whole.has(t)) for (const mode of texts) seeds.push(item(Buffer.from(t), mode));
     this.corpus = new Corpus(path.join(o.out, 'corpus'), this.rng);
     const maxSeed = seeds.reduce((m, s) => Math.max(m, s.bytes.length), 0);
     this.mut = new Mutator(this.rng, { user, auto }, Math.min(o.maxLen, Math.max(64, maxSeed * 2)));
