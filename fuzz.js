@@ -252,6 +252,8 @@ const EXPECT = {
   uninit: 'Run it twice and compare the bytes: some were never written.',
   async: 'The error surfaces after decode returns, as an uncaught exception.',
   sql: 'Look at the query it builds: fzcanary is where SQL would go.',
+  env: 'It sets FZSECRET first: the value comes back in the result.',
+  leftover: 'The first call leaves its words behind; the second result carries them.',
   alias: 'Keep the result, call it again with other input, and look at the first result again.',
   shared: 'Put your own words in the calls, make a second object, and look for them in what it returns.',
   stale: 'Put your own words in the calls, empty the object, and call again: they come back.',
@@ -274,6 +276,15 @@ function reproScript(f, body) {
   ].filter((l) => l !== null);
   if (f.gadget) head.push(`Object.prototype[${JSON.stringify(f.gadget.name)}] = ${JSON.stringify(f.gadget.value)};`, '');
   if (f.gadget) return head.join('\n') + body.replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);');
+  if (f.cat === 'env') return head.join('\n') + "process.env.FZSECRET = 'this-should-stay-in-the-environment';\n" + body;
+  if (f.cat === 'leftover' && f.first) {
+    const lines = body.split('\n');
+    const at = lines.findIndex((l) => l.startsWith('const bytes = '));
+    if (at >= 0) {
+      const call = lines.slice(at + 1).join('\n  ').trimEnd();
+      return head.join('\n') + lines.slice(0, at).join('\n') + `\n{\n  const bytes = Buffer.from('${f.first}', 'hex');\n  ${call}\n}\n{\n  ${lines[at]}\n  ${call}\n}\n`;
+    }
+  }
   if (f.cat !== 'pollution' && f.cat !== 'global') return head.join('\n') + body;
   const watch = [
     "const watched = { 'Object.prototype': Object.prototype, 'Array.prototype': Array.prototype, 'Function.prototype': Function.prototype, Object, globalThis };",
@@ -621,14 +632,14 @@ class Session {
         if (!same(await this.exec(runner, { bytes: min, mode: it.mode }, { timeout }))) min = it.bytes;
       }
 
-      let msg = r.msg, stack = r.stack, also = r.also;
+      let msg = r.msg, stack = r.stack, also = r.also, first = r.first;
       if (clean && !costly) {
         const d = await this.exec(runner, { bytes: min, mode: it.mode }, { detail: true, timeout });
-        if (same(d)) { msg = d.msg || msg; stack = d.stack || stack; also = d.also || also; }
+        if (same(d)) { msg = d.msg || msg; stack = d.stack || stack; also = d.also || also; first = d.first || first; }
       }
       let why = null;
       if (clean && !costly && this.o.instrument) { try { why = await runner.cause({ bytes: min, mode: it.mode }, r.cat, r.sig); } catch (e) {} }
-      this.save({ key, cat: r.cat, sig: r.sig, msg, stack, ms: r.ms, mode: it.mode, input: it.bytes, min, repro, also, why });
+      this.save({ key, cat: r.cat, sig: r.sig, msg, stack, ms: r.ms, mode: it.mode, input: it.bytes, min, repro, also, why, first });
     } finally {
       this.inflight.delete(key0);
       if (loop) this.inflight.delete('loop|' + loop);

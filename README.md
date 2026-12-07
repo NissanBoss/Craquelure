@@ -189,7 +189,8 @@ change nobody ran is not an audited change.
 | `exec`      | input text in the command position of a shell |
 | `cmd`       | the same with the quoting of `cmd.exe`, which is not POSIX quoting |
 | `sql`       | input text outside the quotes of a query |
-| `code`      | input text that would be evaluated as code (`eval`, `Function`, `vm`, `require`) |
+| `code`      | input text that would be evaluated as code (`eval`, `Function` however it is reached, `vm`, `require`, `import()`) |
+| `env`       | the result carries the value of an environment variable the input named |
 | `arg`       | the input becomes an option of the program being launched |
 | `path`      | a path that leaves the root |
 | `ssrf`      | a connection to a host the input chooses |
@@ -204,6 +205,7 @@ change nobody ran is not an audited change.
 | `static`    | only adds a new key to `Object`, `Array` and friends (through `constructor`): weak, it breaks nothing |
 | `proto`     | the returned object inherits from one that came in the input |
 | `uninit`    | the result carries unwritten `allocUnsafe` memory |
+| `leftover`  | the result carries bytes of the call before: a scratch buffer reused without clearing |
 | `complexity`| the cost grows faster than the length and would pass a second at 100 KB; measured by doubling it, with the exponent and the line |
 | `growth`    | the same, but under a second at 100 KB: weak |
 | `hang`      | a loop that does not end, with its line |
@@ -243,6 +245,16 @@ the worker from the moment the target loads, including what is launched late
 from a callback. So is what looks like them: changing permissions or times of a
 file opened for reading, opening the debugger port or signalling other
 processes.
+
+`Function` is watched however it is reached, not only where the package writes
+it: an expression evaluator that lets `constructor.constructor("...")` through
+hands the input to the same constructor, and so does a `vm` context whose
+sandbox object comes from outside. For leaks there are two plants. The worker
+sets `FZSECRET` to a random value, and a result or error that carries it is
+an `env`, unless the function also gives it to plain `${FZSECRET}`: then
+expanding variables is what it is for. And after an input, the same input is
+run once more with its words swapped for others, and again plain: if the plain
+result brings back the swapped words, they came from the call before.
 
 The ones that go by name (`escape`, `bypass`, `host`, `random`) come from what
 the function promises: `escapeRegExp` has to give a pattern that matches its
@@ -635,6 +647,19 @@ sum), one worker, one minute: 6 of 12 before, the range and the sum only; 11 of
 12 now. The cost per input on a JSON tokenizer full of `===` is 3%, and the
 branches reached in 30 seconds are the same.
 
+Sandboxes and leaks, four packages with planted bugs and their careful twins,
+30 seconds, one worker, three seeds: an evaluator that blocks `__proto__` but
+not `constructor`, a calculator on `vm.Script` that blocks `require` and
+`process` by word, a template that looks up names it lacks in `globalThis`,
+and an encoder that pads short messages from a buffer it never clears. Before,
+none of twelve; now twelve of twelve. The evaluator also gives the
+`process.env` it reaches that way, and the calculator a `Function` reached
+from its sandbox object, which is how `vm` is escaped. The four careful twins
+(own properties only, digits only, no fallback, a cleared buffer) give nothing.
+A first attempt missed the encoder: the swapped call had the same length as the
+plain one, which overwrote every byte of it. The swapped call now also comes
+longer.
+
 Objects with declarations, a `Store` whose `query` spins on an id that was
 removed and a queue whose `retry` never ends with negative retries, one worker,
 one minute: none of six before, five of six now, between 6 and 14 seconds.
@@ -770,7 +795,10 @@ Tested on Windows with Node 24 and 26, and on Linux with Node 22 and 24.
   taken for an encoder.
 - **One package at a time.** Each session audits one package for minutes;
   sweeping the whole registry, as Bullseye does, is not what it is for.
-- **`uninit` and `proto`.** They only see what comes back in the result.
+- **`uninit`, `proto`, `env` and `leftover`.** They only see what comes back in
+  the result, not what goes to a log or a socket. `env` only knows the one
+  variable it set, and only when the input names it; `leftover` only looks one
+  call back.
 - **Time.** `complexity` is the only thing that depends on the clock. It asks
   for two matching stretches and is repeated clean, but on a heavily loaded
   machine it can miss cases.

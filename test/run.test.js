@@ -250,6 +250,42 @@ test('memory that was never written, and a regex that backtracks', { timeout: 10
   finds(['--auto', dir], 'mem-out', ['uninit', 'complexity']);
 });
 
+const CLIMB = `
+    const own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+    const scope = { up: (s) => String(s).toUpperCase() };
+    const step = (o, k) => { if (k === '__proto__' || (STRICT && !own(o, k))) throw new Error('no such name: ' + k); return o == null ? undefined : o[k]; };
+    exports.evaluate = (expr) => {
+      const m = /^([\\w.]+)\\("([^"]*)"\\)(\\(\\))?$/.exec(String(expr));
+      if (!m) throw new SyntaxError('expected name("text")');
+      let self, f = scope;
+      for (const k of m[1].split('.')) { self = f; f = step(f, k); }
+      if (typeof f !== 'function') throw new TypeError('not a function');
+      const v = f.call(self, m[2]);
+      return m[3] ? v() : v;
+    };
+    exports.render = (t) => String(t).replace(/\\{\\{([\\w.]+)\\}\\}/g, (x, p) => {
+      const start = own(scope, p.split('.')[0]) || STRICT ? scope : globalThis;
+      return String(p.split('.').reduce((o, k) => o == null ? '' : o[k], start) ?? '');
+    });
+    const scratch = Buffer.alloc(256);
+    exports.frame = (s) => {
+      const b = Buffer.from(String(s));
+      if (b.length > 200) throw new RangeError('too long');
+      if (STRICT) scratch.fill(0);
+      b.copy(scratch);
+      return Buffer.from(scratch.subarray(0, Math.max(24, b.length)));
+    };`;
+
+test('a sandbox the input climbs out of, a variable it reads, and bytes left from the last call', { timeout: 200000 }, () => {
+  const dir = pkg('climb', `const STRICT = false;${CLIMB}`);
+  finds(['--auto', dir], 'climb-out', ['code', 'env', 'leftover']);
+});
+
+test('the same three done carefully are silent', { timeout: 100000 }, () => {
+  const dir = pkg('climb-safe', `const STRICT = true;${CLIMB}`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'climb-safe-out')), []);
+});
+
 test('a new key on Object and a slow climb are kept apart from the real thing', { timeout: 200000 }, () => {
   const dir = pkg('mild', `
     exports.merge = function merge(a, b) {
