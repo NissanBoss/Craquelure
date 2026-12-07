@@ -208,8 +208,8 @@ change nobody ran is not an audited change.
 | `leftover`  | the result carries bytes of the call before: a scratch buffer reused without clearing |
 | `complexity`| the cost grows faster than the length and would pass a second at 100 KB; measured by doubling it, with the exponent and the line |
 | `growth`    | the same, but under a second at 100 KB: weak |
-| `hang`      | a loop that does not end, or one that counts to a number the input sets, with its line |
-| `memory`    | an allocation above `--mem-warn`, stopped before it happens |
+| `hang`      | a loop that does not end, or one that counts to a number the input sets, with the line of the loop itself |
+| `memory`    | an allocation above `--mem-warn`, stopped before it happens, or a loop that grows the heap past most of `--mem`, with the number in the input it counts to |
 | `leak`      | memory never released with the same input repeated, measured after collection, round after round |
 | `exit`      | the input makes the library end the process |
 | `bomb`      | a few dozen bytes that turn into megabytes |
@@ -297,6 +297,22 @@ every method with arguments of those types (`add {"id":1,"tags":["a",""]}`,
 look inside: they put in a made-up word and ask whether someone who should not
 returns it.
 
+**Protocols.** Many parsers are not a function you call with bytes: you build
+an object, hand it the data through one method and close it. When a method is
+declared to take bytes, `--auto` makes a `|feed` mode that does exactly that:
+it builds the object, wraps the input in the type the declaration asks for (an
+`ArrayBuffer` subclass, with the fields the class declares, such as a
+`start: number`), calls the closing method (`flush`, `end`...) and then the
+getters that need no argument and did not throw on an empty object, so what was
+parsed is also read and written back. The mode is named after the protocol, e.g.
+`new Demuxer#append>flush>getTracks|feed`, and the repro does the same steps.
+When the type has a position field (`start`, `offset`), a `|chunks` mode
+also hands the input over in three pieces, each with its position, the way a
+stream delivers it. On a real media parser this took `--auto` from the 3,000
+edges of its helper classes to more than 8,000 in its format code, and found on
+its own the loops and allocations sized by the file that a hand-written target
+had found before.
+
 **Missing dependencies.** With `--auto`, if the package needs another that is
 not installed, a stand-in is put in its place and named. What it answers is
 made up, so in runs that touch it only injection and pollution count. Optional
@@ -315,6 +331,18 @@ each worker writes to disk the input it is running. The next time, that input
 is kept as an `oom` with `reproduces: fatal`, without running it again. After
 three restarts it stops and writes the report. Node 26 catches more of these
 inside the worker, and then it is a plain `oom`.
+Before it gets there, every loop looks at the heap now and then: one that has
+grown it by more than half of `--mem` in a single run is stopped and kept as a
+`memory` finding ("a loop grows the heap by 300 MB while it counts to
+15658734, a uint32 big-endian the input sets at byte 132"), so the worker
+lives. If a mode still takes the whole process down, it is set aside for the
+rest of the session and the others go on.
+
+**One loop, one finding.** When a loop that does not end calls helpers with
+loops of their own, the fuzzer used to stop in whichever helper it was in, and
+the same bug came out three or four times. Now it keeps sampling the stack for
+a few milliseconds and signs the hang with the deepest frame all the samples
+share: the loop that does not end.
 
 **Leaks.** A round with one input, or with 120 variants repeated the same way
 every round, has to leave memory behind, and again in a fresh worker. Then it
@@ -715,8 +743,10 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   and getting closer does not help with a hash, where one bit in changes half
   the bits out. It needs a target with `generate()`, or one that recomputes it
   in `run`.
-- **What `--auto` cannot know.** It does not know which protocol to follow and
-  does not install dependencies: it replaces them. A function that receives a
+- **What `--auto` cannot know.** It follows a protocol only when the
+  declarations say a method takes bytes: build, feed, close. A handshake
+  before the data, a callback that must be set first, or a package without
+  `.d.ts` still needs a target. It does not install dependencies: it replaces them. A function that receives a
   path opening it is not a bug, so what the input gives whole does not count;
   if there was a bug there, it gets away. And it does not know which arguments
   an attacker controls: an `arg` in an option meant for the developer is

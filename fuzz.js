@@ -94,7 +94,7 @@ const USAGE = `usage: craquelure <target.js> [options]
   --time S            stop after S seconds
   --runs N            stop after N executions
   --until CAT,CAT     stop once there is a finding of each of these
-  --corpus DIR        extra seeds, one subdir per mode (repeatable)
+  --corpus DIR        extra seeds, one subdir per mode; with --auto, loose files go to every mode that takes bytes (repeatable)
   --dict FILE         AFL-style dictionary (repeatable)
   --against PKG       with --auto: every input is read by this package too, and
                       where they disagree is a finding; give it more than once
@@ -373,6 +373,10 @@ class Session {
     if (this.o.auto) for (const r of this.runners) r.opts.autoModes = this.o.autoModes || info.modes;
     await Promise.all(this.runners.map((r) => r.ensure()));
     if (info.modes && info.modes.length) this.modes = info.modes;
+    let off = [];
+    if (+process.env.FUZZ_LIVES) try { off = fs.readFileSync(path.join(this.o.out, '.fatal-modes'), 'utf8').split('\n').filter(Boolean); } catch (e) {}
+    const left = this.modes.filter((m) => !off.includes(m));
+    if (left.length && left.length < this.modes.length) { this.aside = this.modes.filter((m) => off.includes(m)); this.modes = left; }
     this.paths = report.roots(info.files || []);
     this.stubs = info.stubs || [];
     this.options = info.options || [];
@@ -579,6 +583,7 @@ class Session {
       const again = await this.exec(runner, it, { detail: true, timeout });
       if (same(again)) return { r: { ...r, msg: again.msg || r.msg, stack: again.stack || r.stack }, repro: 'clean' };
     }
+    if (/^memory: a loop @/.test(r.sig)) return null;
     return { r, repro: warm ? 'warm' : 'no' };
   }
 
@@ -858,7 +863,7 @@ class Session {
   async nested(runner) {
     const t0 = Date.now();
     runner.nextNest = t0 + 2000;
-    const fits = (m) => !m.includes('|') || /\|(str|buf|u8|ab)$/.test(m);
+    const fits = (m) => !m.includes('|') || /\|(str|buf|u8|ab|feed|chunks)$/.test(m);
     const pool = [...this.corpus.byMode].filter(([m]) => fits(m)).flatMap(([, list]) => list.filter((e) => !e.nested && e.ms <= 20 && e.bytes.length >= 16));
     if (!pool.length) { runner.nextNest = t0 + 10000; return; }
     const e = this.rng.pick(pool);
@@ -1054,6 +1059,7 @@ class Session {
       const guilty = out.filter(dies);
       if (guilty.length) out.splice(0, out.length, ...guilty);
     }
+    if (out.length) fs.appendFileSync(path.join(this.o.out, '.fatal-modes'), out.map((f) => f.mode).join('\n') + '\n');
     if (!out.length && lives && oom && !kept) out.note = 'the input that did it was not kept; from now on each worker writes down what it runs, so the next one is';
     return out;
   }
@@ -1091,10 +1097,12 @@ class Session {
     this.mut = new Mutator(this.rng, { user, auto }, Math.min(o.maxLen, Math.max(64, maxSeed * 2)));
 
     const resumed = loadDir(path.join(o.out, 'corpus'), this.modes);
-    const extra = o.corpus.flatMap((d) => loadDir(path.resolve(d), this.modes));
-    const initial = [...resumed, ...extra, ...seeds];
+    const raw = o.auto ? this.modes.filter((m) => /\|(str|buf|u8|ab|feed|chunks)$/.test(m)) : [];
+    const extra = o.corpus.flatMap((d) => loadDir(path.resolve(d), this.modes, raw.length ? raw : this.modes.slice(0, 1)));
+    const initial = [...resumed, ...extra, ...seeds].filter((x) => !this.aside || !this.aside.includes(x.mode));
     console.log(`target  ${o.target}\nout     ${o.out}\nseed    ${o.seed}   jobs ${o.jobs}   coverage ${!o.cov ? 'off' : info.instrumented ? `${info.edges} edges in ${info.files.length} files` : 'V8'}${o.perf ? ' +perf' : ''}${info.skipped.length ? `, ${info.skipped.length} files not instrumented` : ''}\n` +
       (o.auto ? `modes   ${this.modes.join(', ')}\n` : '') +
+      (this.aside ? `aside   ${this.aside.join(', ')}: took the whole process down, so the rest go on without it\n` : '') +
       (info.kept && info.kept.length ? `keeps   ${info.kept.join(', ')}\n` : '') +
       (this.stubs.length ? `missing ${this.stubs.join(', ')}: stood in for; only injection and pollution count in what uses them\n` : '') +
       `inputs  ${seeds.length} seeds, ${resumed.length} resumed, ${extra.length} extra   dict ${user.length} given + ${auto.length} from source`);

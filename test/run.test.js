@@ -123,6 +123,84 @@ test('boxes nested inside themselves until the stack is gone, and the same parse
   assert.ok(!fuzz([capped, '--time', '15'], path.join(base, 'capped-out')).includes('stack'), said);
 });
 
+const DEMUX = (cap) => `
+    class Chunk extends ArrayBuffer { constructor(n) { super(n); this.start = 0; } }
+    class Demuxer {
+      constructor() { this.parts = []; this.next = 0; this.sum = 0; }
+      append(chunk) {
+        if (!(chunk instanceof ArrayBuffer) || chunk.start !== this.next) throw new Error('chunks must come in order, each with its start');
+        this.parts.push(new Uint8Array(chunk));
+        this.next += chunk.byteLength;
+      }
+      flush() {
+        const all = Buffer.concat(this.parts);
+        if (all.length < 8 || all.toString('latin1', 0, 4) !== 'moov') return;
+        const n = ${cap ? 'Math.min(all.readUInt32BE(4), 4096)' : 'all.readUInt32BE(4)'};
+        for (let i = 0; i < n; i++) this.sum += i & 1;
+      }
+      getSum() { return this.sum; }
+    }
+    exports.Chunk = Chunk;
+    exports.createDemuxer = () => new Demuxer();`;
+const DEMUX_TYPES = `
+export declare class Chunk extends ArrayBuffer { start: number; constructor(byteLength: number); }
+export declare class Demuxer { append(chunk: Chunk): void; flush(): void; getSum(): number; }
+export declare function createDemuxer(): Demuxer;
+`;
+
+test('--auto builds the object, feeds it the bytes the way its types say, and closes it', { timeout: 200000 }, () => {
+  const typed = (name, cap) => {
+    const dir = pkg(name, DEMUX(cap));
+    fs.writeFileSync(path.join(dir, 'index.d.ts'), DEMUX_TYPES);
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0', main: 'index.js', types: 'index.d.ts' }));
+    return dir;
+  };
+  const out = path.join(base, 'demux-out');
+  finds(['--auto', typed('demux', false)], 'demux-out', ['hang']);
+  const id = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('hang-'));
+  const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8'));
+  assert.match(info.mode, /#append>flush>getSum\|(feed|chunks)$/, said);
+  assert.match(fs.readFileSync(path.join(out, 'findings', id, 'repro.mjs'), 'utf8'), /v\["start"\]/);
+  assert.ok(!fuzz(['--auto', typed('demuxcap', true), '--time', '15'], path.join(base, 'demuxcap-out')).includes('hang'), said);
+});
+
+test('an endless loop that calls helpers with loops of their own is one finding', { timeout: 100000 }, () => {
+  const dir = pkg('spin', `
+    const sum = (s, n) => { let t = 0; for (let j = 0; j < n; j++) t += s.charCodeAt(j % s.length) | 0; return t; };
+    const mix = (s) => { let t = 0; for (let j = 0; j < 48; j++) t ^= (t << 1) + j; return t; };
+    exports.parse = (s) => {
+      if (typeof s !== 'string' || s[0] !== '#') return 0;
+      let i = 1, t = 0;
+      while (i < s.length) {
+        t += sum(s, 40 + (i & 7)) + mix(s);
+        if (s[i] === '~') continue;
+        i++;
+      }
+      return t;
+    };`);
+  const out = path.join(base, 'spin-out');
+  fuzz(['--auto', dir, '--time', '25'], out);
+  const hangs = fs.readdirSync(path.join(out, 'findings')).filter((d) => d.startsWith('hang-'));
+  assert.equal(hangs.length, 1, said);
+  assert.match(JSON.parse(fs.readFileSync(path.join(out, 'findings', hangs[0], 'info.json'), 'utf8')).signature, /^hang @ index\.js:7$/);
+});
+
+test('a loop that fills the heap is a finding, not a dead process', { timeout: 100000 }, () => {
+  const dir = pkg('heapy', `
+    exports.decode = (b) => {
+      const buf = Buffer.from(b);
+      if (buf.length < 8 || buf.toString('latin1', 0, 4) !== 'LIST') throw new Error('not a list');
+      const n = buf.readUInt32BE(4);
+      const items = [];
+      for (let i = 0; i < n; i++) items.push({ index: i, name: 'item' + i, tags: [i, i + 1] });
+      return items.length;
+    };`);
+  const out = path.join(base, 'heapy-out');
+  finds(['--auto', dir], 'heapy-out', ['memory']);
+  const id = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('memory-'));
+  assert.match(JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8')).message, /^a loop grows the heap by \d+ MB/, said);
+});
+
 test('a constant no input holds, reached by getting closer', { timeout: 100000 }, () => {
   const file = path.join(base, 'closer.js');
   fs.writeFileSync(file, `
