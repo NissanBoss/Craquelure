@@ -196,7 +196,7 @@ test('a loop that fills the heap is a finding, not a dead process', { timeout: 1
       return items.length;
     };`);
   const out = path.join(base, 'heapy-out');
-  finds(['--auto', dir], 'heapy-out', ['memory']);
+  finds(['--auto', dir, '--mem', '128'], 'heapy-out', ['memory']);
   const id = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('memory-'));
   assert.match(JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8')).message, /^a loop grows the heap by \d+ MB/, said);
 });
@@ -547,7 +547,7 @@ test('a worker that takes the whole process down is outlived, and the second one
     };`);
   const out = path.join(base, 'boom-out');
   assert.ok(fuzz(['--auto', dir, '--time', '60'], out).includes('oom'), said);
-  const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', fs.readdirSync(path.join(out, 'findings'))[0], 'info.json'), 'utf8'));
+  const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('oom-')), 'info.json'), 'utf8'));
   assert.ok(['fatal', 'clean'].includes(info.reproduces), info.reproduces);
   assert.ok(Buffer.from(info.hex, 'hex').subarray(0, 2).equals(Buffer.from('#!')));
   assert.ok(fs.existsSync(path.join(out, 'report.md')));
