@@ -606,6 +606,12 @@ Outside the benchmark, an earlier version found bugs in
 [`@colyseus/schema`](https://github.com/colyseus/schema) that were reported to
 the maintainer and led to `InputDecoder` rejecting malformed input in
 [5.0.51](https://github.com/colyseus/schema/releases/tag/5.0.51).
+In [mp4box.js](https://github.com/gpac/mp4box.js), small crafted files make
+five of its box parsers allocate gigabytes or overflow the stack, reported in
+[#599](https://github.com/gpac/mp4box.js/issues/599). They were first found
+with a target written by hand; this version, given only the package
+(`--auto`), finds four of the five on its own: the loops sized by the file in
+`stsz` and `trun`, the item allocation and the container recursion.
 
 The rest come from planted bugs, in toy packages or copies of real ones, with
 two workers and three seeds unless said otherwise.
