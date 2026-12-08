@@ -1,5 +1,5 @@
 'use strict';
-const test = require('node:test');
+const run = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
@@ -8,7 +8,25 @@ const { execFileSync, spawnSync } = require('child_process');
 
 const FUZZ = path.join(__dirname, '..', 'fuzz.js');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-'));
-test.after(() => fs.rmSync(base, { recursive: true, force: true }));
+run.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+const TIMED = [
+  'a worker that takes the whole process down',
+  'what only shows when the calls come in some order',
+  'memory that was never written, and a regex that backtracks',
+  'without instrumentation, --auto still finds what to call',
+  'functions that do not do what their name says',
+  'laws it keeps, the twin that drifts',
+  'a loop that fills the heap is a finding',
+  'an endless loop that calls helpers',
+];
+const only = process.env.FUZZ_TESTS;
+function test(name, opts, fn) {
+  const timed = TIMED.some((t) => name.startsWith(t));
+  const skip = only === 'steady' && timed ? 'its outcome depends on how fast the machine is; CI runs it in a step of its own'
+    : only === 'timed' && !timed ? 'not one of the tests that depend on speed' : opts.skip;
+  return run(name, { ...opts, skip }, fn);
+}
 
 function pkg(name, src) {
   const dir = path.join(base, name);

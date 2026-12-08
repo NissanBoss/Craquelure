@@ -1,6 +1,6 @@
 {
   "name": "craquelure",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Coverage-guided fuzzer for JavaScript libraries that finds logic and security bugs without a harness, and hands the maintainer a ten-line reproducer.",
   "license": "MIT",
   "author": "NissanBoss",

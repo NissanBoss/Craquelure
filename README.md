@@ -733,7 +733,7 @@ this one between 3 and 5, most of it start-up. A first run had one seed stuck
 at 138,000 inputs: it was not the target but the mutator, which rescanned deeply
 nested JSON from the start of the line on every mutation.
 
-Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Node 22 and 26.
+Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Node 22 and 26. Eight tests whose outcome depends on how fast the machine is (a hang, a heap filling up, a process that dies) run in a step of their own that warns instead of failing the build; `FUZZ_TESTS=steady` or `timed` picks one group locally.
 
 ## What it does not cover
 

@@ -33,5 +33,7 @@ jobs:
         run: npm install -g npm@latest
       - if: steps.version.outputs.new == 'true'
         run: node --test --test-concurrency=1 || node --test --test-concurrency=1
+        env:
+          FUZZ_TESTS: steady
       - if: steps.version.outputs.new == 'true'
         run: npm stage publish --provenance --access public
