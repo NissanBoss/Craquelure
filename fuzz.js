@@ -271,10 +271,11 @@ const EXPECT = {
 const named = (mode) => mode.split('|')[0].replace(/^new /, '').replace(/\(.*$/, '').split('#')[0] || null;
 const said = (text, name) => new RegExp(`(^|[^\\w$])${name.replace(/[.$]/g, '\\$&')}(?![\\w$])`).test(text);
 
+const oneLine = (s) => String(s).split('\n')[0].replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ');
 function reproScript(f, body) {
   const head = [
-    `// ${f.cat}: ${f.sig}`,
-    f.msg ? `// ${String(f.msg).split('\n')[0].slice(0, 200)}` : null,
+    `// ${f.cat}: ${oneLine(f.sig)}`,
+    f.msg ? `// ${oneLine(f.msg).slice(0, 200)}` : null,
     EXPECT[f.cat] ? `// ${EXPECT[f.cat]}` : null,
     '',
   ].filter((l) => l !== null);
@@ -359,7 +360,7 @@ class Session {
   async startRunners(n, warm) {
     if (this.o.auto) warm = [];
     for (let i = 0; i < n; i++) {
-      const r = new Runner({ ...this.o, journal: this.o.journal ? path.join(this.o.out, `.running-${i}`) : null }, this.hub, this.accept);
+      const r = new Runner({ ...this.o, journal: this.o.journal ? path.join(this.o.out, `.running-${i}`) : null, onLeftover: (l) => this.leftover(l) }, this.hub, this.accept);
       r.warm = warm;
       this.runners.push(r);
     }
@@ -558,8 +559,10 @@ class Session {
     const o = this.o;
     if (r.cat === 'hang') {
       await runner.restart();
-      const again = await this.exec(runner, it, { timeout: o.timeout * 3 });
-      if (again.cat === 'hang') return { r: /^hang \(/.test(r.sig) ? again : r, repro: 'clean' };
+      let alone = true;
+      let again = await this.exec(runner, it, { timeout: o.timeout * 3, inspect: false });
+      if (again.cat !== 'hang' && !(again.ms > o.slow)) { alone = false; again = await this.exec(runner, it, { timeout: o.timeout * 3 }); }
+      if (again.cat === 'hang') return { r: /^hang \(/.test(r.sig) ? again : r, repro: 'clean', alone };
       if (again.ms > o.slow && again.cat !== 'known') {
         return { r: { ...again, cat: 'slow', sig: `slow (${it.mode})`, msg: `${again.ms.toFixed(0)} ms (the first run hung past ${o.timeout} ms)` }, repro: 'clean' };
       }
@@ -578,16 +581,19 @@ class Session {
     const timeout = o.timeout * 2;
     let warm = false;
     if (r.cat !== 'oom' && r.cat !== 'crash') warm = same(await this.exec(runner, it, { timeout }));
-    await runner.restart();
-    for (let i = 0; i < (r.cat === 'memory' ? 3 : 1); i++) {
-      const again = await this.exec(runner, it, { detail: true, timeout });
-      if (same(again)) return { r: { ...r, msg: again.msg || r.msg, stack: again.stack || r.stack }, repro: 'clean' };
+    for (const alone of r.cat === 'oom' || r.cat === 'crash' ? [true, false] : [false]) {
+      await runner.restart();
+      for (let i = 0; i < (r.cat === 'memory' ? 3 : 1); i++) {
+        const again = await this.exec(runner, it, { detail: true, timeout, inspect: !alone });
+        if (same(again)) return { r: { ...r, msg: again.msg || r.msg, stack: again.stack || r.stack }, repro: 'clean', alone };
+      }
     }
     if (/^memory: a loop @/.test(r.sig)) return null;
     return { r, repro: warm ? 'warm' : 'no' };
   }
 
   async finding(it, r0, runner) {
+    if (['hang', 'oom', 'crash'].includes(r0.cat) && r0.running && !Buffer.from(it.bytes).equals(Buffer.from(r0.running))) it = { ...it, bytes: r0.running };
     const key0 = r0.cat + '|' + r0.sig;
     const seen = this.findings.get(key0);
     if (seen) { seen.hits++; if (seen.repro === 'clean' || seen.tries >= 4) return; seen.tries++; }
@@ -632,10 +638,10 @@ class Session {
       const same = (x) => x.cat === r.cat && (loose(r.cat, r.sig) || x.sig === r.sig);
       const clean = repro === 'clean';
       let min = clean
-        ? await minimize(it.bytes, async (b) => same(await this.exec(runner, { bytes: b, mode: it.mode }, { timeout, where: false, quick: r.cat !== 'memory' })), costly ? 40 : 500, { zero: !costly, ms: costly ? 5000 : 8000 })
+        ? await minimize(it.bytes, async (b) => same(await this.exec(runner, { bytes: b, mode: it.mode }, { timeout, where: false, quick: r.cat !== 'memory', inspect: !c.alone })), costly ? 40 : 500, { zero: !costly, ms: costly ? 5000 : 8000 })
         : it.bytes;
 
-      if (hang && min.length !== it.bytes.length && (await this.exec(runner, { bytes: min, mode: it.mode }, {})).cat !== 'hang') min = it.bytes;
+      if (hang && min.length !== it.bytes.length && (await this.exec(runner, { bytes: min, mode: it.mode }, { inspect: !c.alone })).cat !== 'hang') min = it.bytes;
       if (['pollution', 'static', 'global'].includes(r.cat) && min.length !== it.bytes.length) {
         await runner.restart();
         if (!same(await this.exec(runner, { bytes: min, mode: it.mode }, { timeout }))) min = it.bytes;
@@ -698,7 +704,10 @@ class Session {
     if (!info.reported && !this.findings.has(f.key)) this.fresh = (this.fresh || 0) + 1;
     fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify(info, null, 2) + '\n');
     if (this.target.repro) {
-      try { fs.writeFileSync(path.join(dir, this.o.auto ? 'repro.mjs' : 'repro.js'), this.tidy(reproScript(f, this.shorter(f, this.target.repro(hex(f.min), f.mode))), true, dir)); }
+      try {
+        fs.writeFileSync(path.join(dir, this.o.auto ? 'repro.mjs' : 'repro.js'), this.tidy(reproScript(f, this.shorter(f, this.target.repro(hex(f.min), f.mode))), true, dir));
+        if (this.o.auto) (this.made = this.made || new Set()).add(dir);
+      }
       catch (e) { this.say(`target.repro failed for ${id}: ${e && e.message}`); }
     }
     for (const a of f.also || []) {
@@ -715,6 +724,21 @@ class Session {
     const rel = path.relative(process.cwd(), dir);
     const shown = rel.startsWith('..') ? dir : rel;
     this.say(`[${f.cat}] ${f.sig}${note}${info.source ? `\n        in ${info.source}` : ''}\n        ${f.min.length} bytes -> ${shown}${f.msg ? '\n        ' + String(f.msg).split('\n')[0].slice(0, 160) : ''}${f.why && f.why.length ? `\n        only when ${f.why[0].where}: ${f.why[0].code.slice(0, 80)}` : ''}`);
+  }
+
+  async scripts() {
+    const done = await require('./lib/check').scripts([...this.made], require('./lib/auto').locate(this.o.auto), this.o.timeout);
+    const count = (...k) => done.filter((d) => k.includes(d.shows)).length;
+    for (const d of done) if (d.shows === 'no' || d.shows === 'cannot run') this.say(`repro.mjs of ${d.id} ${d.shows === 'no' ? 'does not show it' : 'cannot run'}: ${d.why}`);
+    const parts = [`${count('yes')} show the bug`, `${count('runs')} run to the end (read what they print)`, `${count('stops')} stop with an error`, `${count('no', 'cannot run')} do not show it`, `${count('not checked')} not checked`];
+    this.say(`ran each new repro.mjs in a process of its own: ${parts.filter((x) => !x.startsWith('0 ')).join(', ')}`);
+  }
+
+  leftover(names) {
+    this.left = this.left || new Set();
+    const fresh = names.filter((n) => !this.left.has(n));
+    for (const n of fresh) this.left.add(n);
+    if (fresh.length) this.say(`the fuzzer left ${fresh.join(', ')} changed after a run; put back, and nothing was blamed on the package`);
   }
 
   nextBatch() {
@@ -798,7 +822,7 @@ class Session {
   async pump(runner) {
     const t0 = Date.now();
     await this.pumpOnce(runner);
-    runner.nextPump = Date.now() + Math.max(this.toPump.length || this.rePumps.length ? 100 : 400, 5 * (Date.now() - t0));
+    runner.nextPump = Date.now() + Math.max(this.rePumps.length ? 10 : this.toPump.length ? 100 : 400, 5 * (Date.now() - t0));
   }
 
   async pumpOnce(runner) {
@@ -812,7 +836,7 @@ class Session {
       const list = guided.series(p, this.o.deepLen);
       if (!list.length) continue;
       const t0 = Date.now();
-      const r = await runner.measure(list.map((x) => x.bytes), e.mode, this.o.slow);
+      const r = await this.curve(list, e.mode, runner, this.o.slow);
       this.spend(e.mode, Date.now() - t0);
       if (r.cat) {
         promising = true;
@@ -829,7 +853,7 @@ class Session {
       const g = guided.growth(r.runs);
       if (g) { promising = true; await this.superlinear(p, e.mode, g, runner); }
     }
-    if (planned && promising && this.findings.size === had && (planned.tries || 0) < 3) this.rePumps.unshift({ ...planned, tries: (planned.tries || 0) + 1 });
+    if (planned && promising && this.findings.size === had && (planned.tries || 0) < 3) this.rePumps.splice(Math.max(0, this.rePumps.length - 6), 0, { ...planned, tries: (planned.tries || 0) + 1 });
   }
 
   async leak(runner) {
@@ -987,9 +1011,16 @@ class Session {
 
   async grows(p, mode, runner, stop = this.o.slow) {
     const list = guided.series(p, this.o.deepLen);
-    const r = await runner.measure(list.map((x) => x.bytes), mode, stop);
+    const r = await this.curve(list, mode, runner, stop);
     const g = r.runs && guided.growth(r.runs);
     return g ? { g, runs: r.runs, list } : null;
+  }
+
+  async curve(list, mode, runner, stop) {
+    const r = await runner.measure(list.map((x) => x.bytes), mode, stop);
+    if (r.cat !== 'hang' || !(r.at >= 4)) return r;
+    const before = await runner.measure(list.slice(0, r.at).map((x) => x.bytes), mode, stop);
+    return before.runs && guided.growth(before.runs) ? before : r;
   }
 
   async shrinkPump(p, mode, runner) {
@@ -1083,7 +1114,7 @@ class Session {
     for (const t of info.tokens) auto.push(dict.toBytes(t));
     for (const [src] of info.regexes.slice(0, 400)) for (const t of regexgen.generate(src, this.rng, 2)) auto.push(dict.toBytes(t));
     const texts = this.modes.filter((m) => !m.includes('|') || /\|(str|buf|u8|ab|multi)$/.test(m));
-    const each = info.regexes.slice(0, 200).map(([src]) => regexgen.pumps(src, this.rng).slice(0, 6)).map((list) => ['!', '', '\n\n'].flatMap((tail) => list.map(([head, unit]) => ({ head: Buffer.from(head), unit: Buffer.from(unit), tail: Buffer.from(tail) }))));
+    const each = info.regexes.slice(0, 200).map(([src]) => regexgen.pumps(src, this.rng).slice(0, 6)).map((list) => ['!', '\n!', '', '\n\n'].flatMap((tail) => list.map(([head, unit]) => ({ head: Buffer.from(head), unit: Buffer.from(unit), tail: Buffer.from(tail) }))));
     for (let k = 0; this.rePumps.length < 600 && each.some((x) => x.length > k); k++) {
       for (const list of each) if (list[k]) for (const mode of texts) this.rePumps.push({ p: list[k], mode });
     }
@@ -1144,6 +1175,7 @@ class Session {
     if (this.changes) { this.writeChanges(); console.log(this.describeChanges(true).join('\n')); }
     if (o.auto) await this.chains(this.runners[0]);
     await this.closeRunners();
+    if (this.made && this.made.size) await this.scripts();
     const n = this.findings.size;
     console.log(n ? `\n${n} finding${n > 1 ? 's' : ''} in ${path.join(o.out, 'findings')}` : '\nno findings');
     if (n || this.changes || o.ci) console.log(`summary in ${report.write(o.out)}`);

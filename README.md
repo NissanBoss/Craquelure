@@ -107,6 +107,27 @@ package's tests and in the JS examples of its README, such as
 `render(tpl, data, { partials: {...} })`, are also read with the parser, and
 their literal arguments become seeds for that function, as Bullseye does.
 
+**What a call needs to get past the first check.** A function that wants
+`{ connectString, directory, appID }` throws on everything else, so the line
+with the bug never runs. `--auto` reads the source of each function and works
+out what it asks of each parameter: the properties it reads (also through a
+helper, a destructuring, an `Object.assign` or a list of required names), what
+it treats as a list, what it compares with fixed words, what it calls, and which
+argument has to be a path that exists. From that it writes argument lists that
+get through, and following the data puts the payloads in. Classes get a `|life`
+mode: the input is the constructor's arguments and then the calls, so a value
+kept by the constructor and used three methods later is in reach.
+
+**Branches for another system.** `if (process.platform === 'darwin')` is dead
+code on every machine that is not a Mac. When the source names other platforms,
+the package is loaded again as if it were on each one, and what does something
+different there gets a mode of its own, `open@darwin|args`. The repro sets the
+same platform before it imports the package.
+
+**Servers it starts by itself.** Many packages are a server, not a function:
+they call `listen` when they load or in a `start()`. No port is opened, the
+server is kept, and the requests go straight to it.
+
 **The laws it already keeps.** Many bugs break nothing: the function returns
 something plausible and no detector fires. But almost every package keeps laws
 nobody wrote down. What normalizes, sanitizes or cleans (`normalize`,
@@ -246,6 +267,21 @@ from a callback. So is what looks like them: changing permissions or times of a
 file opened for reading, opening the debugger port or signalling other
 processes.
 
+The hooks look like what they replace: same name, same length, same source
+from `Function.prototype.toString`, no `prototype` where the built-in has none.
+A package that checks its built-ins before trusting them used to see the hooks
+and freeze, and that freeze was reported as its bug. After every message the
+worker also checks that none of its own hooks were left in place; if one was, it
+is put back and named, and nothing is blamed on the package.
+
+A command that is cut off still has to answer something, or a package that finds
+a process with `lsof` and then kills it stops after the first half. Depending on
+the input, it answers nothing, a number, or a small table, and a finding that
+needed that answer says which one it was. In the same way, a path with the
+canary that leaves the root is said to exist when it is asked about, because a
+server that checks first and opens later has the same bug; what counts is still
+the opening.
+
 `Function` is watched however it is reached, not only where the package writes
 it: an expression evaluator that lets `constructor.constructor("...")` through
 hands the input to the same constructor, and so does a `vm` context whose
@@ -323,6 +359,23 @@ read. `--no-stubs` turns this off.
 in a fresh one. If it only reproduces warm (a recursion right at the stack
 limit depends on the JIT) it is marked `warm`; if it does not reproduce, `no`.
 Only the ones that reproduce clean are minimized.
+
+**What happens late.** A wrapper that checks a file and then builds a command
+launches it from a callback, when the fuzzer is already several inputs ahead.
+Each run carries its own async context, so a sink reached late is charged to
+the input that started it, and compared with that input, not with whichever one
+was running at the time.
+
+**The script itself.** Repeating the input in a worker proves the bug, not the
+`repro.mjs` a maintainer will run. So at the end of a session each new
+`repro.mjs` is run once in a `node` process of its own, with the import pointed
+at the package that was fuzzed, and `info.json` and the report say what it did:
+shows it (the hang outlives its time, the stack overflows, the same error comes
+out, the prototype is written, the input reaches the command or the path), runs
+to the end and has to be read, or does not show it, and why. That process has
+the same blocks as the worker, so a `repro.mjs` that proves a command injection
+never launches the command, and Node's permission model is on behind them. One
+that has to open a port is left unchecked, and says so.
 
 **An OOM that takes the process down.** A worker's heap limit stops what grows
 little by little, but a single huge allocation (a string that doubles) makes V8
@@ -435,8 +488,10 @@ target's tokens, AFL files (`--dict`), the strings in the code, operands seen
 at run time, the names and literals of its type declarations, and strings
 generated from the package's regexes. Separately, a piece of an input is
 repeated until the cost shows: that is where `stack` and `complexity` come
-from. A known hang or allocation is cut off at once, so an easy bug does not eat
-the session.
+from. Every regex gets its own pieces, also the ones the package puts together
+with `new RegExp(...)`, and after a `.*` the first piece to try is the separator
+that comes next, because that is what makes it start again. A known hang or
+allocation is cut off at once, so an easy bug does not eat the session.
 
 Repeating a piece cannot reach the recursion of a binary container format: each
 level needs its own correct length, and so does every box around it. So the
@@ -728,6 +783,14 @@ Objects with declarations, a `Store` whose `query` spins on an id that was
 removed and a queue whose `retry` never ends with negative retries, one worker,
 one minute: none of six before, five of six now, between 6 and 14 seconds.
 
+Twenty-four packages with one planted bug each, one per way that the injection
+and path cases of SecBench.js have to be called (options with required fields,
+lists, constructors that keep their arguments, other platforms, servers that
+start by themselves), one worker, 20 seconds: 4 of 24 with 0.3.1, 24 of 24 now.
+They are in `bench/calls`. They are planted and the tool was improved while
+looking at them, so this says those ways are covered, not how many of the
+published bugs it finds; that has not been measured.
+
 Against [Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js) 4.0.0
 in `--sync` mode, one process each, same seeds. On a JSON tokenizer, 30
 seconds: Jazzer runs 400,000 to 423,000 inputs and its corpus reaches 484 to
@@ -751,8 +814,12 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   in `run`.
 - **What `--auto` cannot know.** It follows a protocol only when the
   declarations say a method takes bytes: build, feed, close. A handshake
-  before the data, a callback that must be set first, or a package without
-  `.d.ts` still needs a target. It does not install dependencies: it replaces them. A function that receives a
+  before the data or a callback that must be set first still needs a target.
+  What a call needs is read from the source one function at a time: a value
+  checked against something computed, or a field read through a name built at
+  run time, is not seen. Another platform is only `process.platform`,
+  `os.platform()` and `os.type()`: paths, line endings and the file system are
+  still those of this machine. It does not install dependencies: it replaces them. A function that receives a
   path opening it is not a bug, so what the input gives whole does not count;
   if there was a bug there, it gets away. And it does not know which arguments
   an attacker controls: an `arg` in an option meant for the developer is
@@ -868,6 +935,9 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
 - **Time.** `complexity` is the only thing that depends on the clock. It asks
   for two matching stretches and is repeated clean, but on a heavily loaded
   machine it can miss cases.
+- **The first calls.** `--auto` tries a few fixed inputs to choose what to call.
+  If one of those already hangs the package inside a regex, the session stops
+  with the function it was in and looks no further.
 - **The scanner gives leads, not bugs**, except regexes, which are measured. A
   slow regex that never receives outside input is not a bug either.
 - **One bug hides the ones behind it.** Known hangs and allocations are cut off

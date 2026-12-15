@@ -297,6 +297,22 @@ test('a shell command built from input, launched from a callback', { timeout: 10
   assert.ok(!fs.existsSync(mark), 'the command must never run');
 });
 
+test('what a callback does late is blamed on the input that started it', { timeout: 100000 }, () => {
+  const dir = pkg('owed', `${WRAPPER}
+    exports.size = (text) => String(text).length;
+    exports.convert = (name, cb) => { fs.stat(String(name), () => exec('convert ' + name, () => cb())); };
+    exports.upper = (text) => String(text).toUpperCase();
+    exports.run = (command, cb) => { fs.stat('.', () => exec(command, () => cb())); };`);
+  finds(['--auto', dir], 'owed-out', ['exec', 'cmd'], 40);
+  const found = path.join(base, 'owed-out', 'findings');
+  for (const id of fs.readdirSync(found).filter((d) => /^(exec|cmd)-/.test(d))) {
+    const info = JSON.parse(fs.readFileSync(path.join(found, id, 'info.json'), 'utf8'));
+    assert.match(info.mode, /^convert\|/, id);
+    assert.strictEqual(info.reproduces, 'clean', id);
+    assert.deepStrictEqual(info.script, { shows: 'yes' }, `${id}\n${said}`);
+  }
+});
+
 test('the same wrapper done well is silent', { timeout: 100000 }, () => {
   const dir = pkg('safe', `${WRAPPER}
     module.exports = function convert(name, cb) { execFile('convert', ['--', name], cb); };`);
@@ -371,6 +387,11 @@ test('options, paths, code and patterns from the input', { timeout: 200000 }, ()
     exports.find = (word) => new RegExp('^' + word);`);
   finds(['--auto', dir], 'sinks-out', ['arg', 'path', 'code', 'regexp']);
   assert.deepStrictEqual(fs.readdirSync(base).sort().filter((x) => x.includes('canary')), []);
+  const found = path.join(base, 'sinks-out', 'findings');
+  for (const id of fs.readdirSync(found).filter((d) => /^(arg|path|code)-/.test(d))) {
+    const info = JSON.parse(fs.readFileSync(path.join(found, id, 'info.json'), 'utf8'));
+    assert.deepStrictEqual(info.script, { shows: 'yes' }, `${id}\n${said}`);
+  }
 });
 
 test('memory that was never written, and a regex that backtracks', { timeout: 100000 }, () => {
@@ -567,7 +588,7 @@ test('a worker that takes the whole process down is outlived, and the second one
   assert.ok(fuzz(['--auto', dir, '--time', '60'], out).includes('oom'), said);
   const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('oom-')), 'info.json'), 'utf8'));
   assert.ok(['fatal', 'clean'].includes(info.reproduces), info.reproduces);
-  assert.ok(Buffer.from(info.hex, 'hex').subarray(0, 2).equals(Buffer.from('#!')));
+  assert.match(Buffer.from(info.hex, 'hex').toString(), /^(\[?")?#!/);
   assert.ok(fs.existsSync(path.join(out, 'report.md')));
 });
 
@@ -1059,4 +1080,153 @@ test('a new version: the bug in what changed, and what it answers differently', 
   assert.ok(c.places.length >= 2 && c.places.some((p) => p.run), JSON.stringify(c.places));
   assert.ok(!c.places.some((p) => p.fn === 'point'));
   assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /## What changed/);
+});
+
+test('each new repro.mjs is run on its own and says whether it shows the bug', { timeout: 100000 }, () => {
+  const dir = pkg('shown', `
+    exports.decode = (s) => {
+      if (typeof s !== 'string') return 0;
+      if (s.startsWith('(')) { const deep = (n) => n > 0 ? deep(n + 1) : 0; return deep(s.length); }
+      if (s.startsWith('#')) { let i = 0; while (s[1] === '#') i++; return i; }
+      return s.length;
+    };`);
+  finds(['--auto', dir], 'shown-out', ['stack', 'hang'], 40);
+  const out = path.join(base, 'shown-out');
+  for (const id of fs.readdirSync(path.join(out, 'findings'))) {
+    const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8'));
+    assert.deepStrictEqual(info.script, { shows: 'yes' }, `${id}\n${said}`);
+    assert.ok(!fs.existsSync(path.join(out, 'findings', id, '.check.mjs')));
+  }
+  assert.match(said, /ran each new repro\.mjs in a process of its own: 2 show the bug/);
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /- repro\.mjs on its own: shows it/);
+});
+
+test('a regex the package puts together is pumped like one written whole', { timeout: 100000 }, () => {
+  const dir = pkg('built', `const units = ['ms', 'sec', 'min'];
+    const whole = new RegExp('^((?:\\\\d+)?\\\\.?\\\\d+) *(' + units.join('|') + ')?$', 'i');
+    module.exports = function span(s) { if (typeof s !== 'string') return 0; const m = whole.exec(s); return m ? parseFloat(m[1]) : 0; };`);
+  const out = path.join(base, 'built-out');
+  const found = new Set(fuzz(['--auto', dir, '--time', '8', '--until', 'complexity'], out));
+  assert.ok(found.has('complexity'), said);
+  const at = path.join(out, 'findings');
+  const { script } = JSON.parse(fs.readFileSync(path.join(at, fs.readdirSync(at).find((d) => d.startsWith('complexity')), 'info.json')));
+  assert.ok(script.shows === 'runs', JSON.stringify(script));
+});
+
+test('a hang is handed over with the input that hangs, not the one it was made from', { timeout: 100000 }, () => {
+  const dir = pkg('variant', `module.exports = function read(s) {
+    if (typeof s !== 'string') throw new TypeError('text');
+    if (s === 'jhua') return { kind: 'known', s };
+    if ([...s].reverse().join('') === 'bvik') /^(x+x+)+y$/.test('x'.repeat(40));
+    return { s };
+  };`);
+  const out = path.join(base, 'variant-out');
+  const found = new Set(fuzz(['--auto', dir, '--time', '15', '--until', 'hang'], out));
+  assert.ok(found.has('hang'), said);
+  const at = path.join(out, 'findings');
+  for (const d of fs.readdirSync(at).filter((x) => x.startsWith('hang'))) {
+    assert.match(fs.readFileSync(path.join(at, d, 'min.bin'), 'latin1'), /kivb/);
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(at, d, 'info.json'))).script.shows, 'yes');
+  }
+});
+
+test('a promise library that reports its own rejections does not take the process down', { timeout: 100000 }, () => {
+  const dir = pkg('thens', `function Own() { this.then = (ok, no) => { setImmediate(() => no && no(this.why)); return this; }; }
+    module.exports = function read(s) {
+      const p = new Own();
+      if (String(s).includes('a')) { p.why = new Error('no a here'); process.emit('unhandledRejection', p.why, p); } else p.then = undefined;
+      return p;
+    };`);
+  assert.ok(!fuzz(['--auto', dir, '--time', '5'], path.join(base, 'thens-out')).includes('async'), said);
+});
+
+test('a package that checks the built-ins sees them as they are', { timeout: 100000 }, () => {
+  const dir = pkg('natives', `
+    const fs = require('fs');
+    const native = (f) => /\\[native code\\]/.test(Function.prototype.toString.call(f)) && !('prototype' in f);
+    exports.parse = (s) => {
+      if (typeof s !== 'string') return 0;
+      const real = native(String.prototype.includes) && native(String.prototype.split) && native(Map.prototype.get) && native(Array.prototype.indexOf) &&
+        String.prototype.indexOf.name === 'indexOf' && String.prototype.startsWith.length === 1 &&
+        fs.readFileSync.name === 'readFileSync' && Function.prototype.toString.call(fs.readFileSync).startsWith('function readFileSync');
+      if (!real) for (;;) {}
+      return s.includes('x') ? s.split('x').length : s.indexOf('y');
+    };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '15', '--ci'], path.join(base, 'natives-out')), [], said);
+});
+
+const read = (out) => fs.readdirSync(path.join(base, out, 'findings')).map((id) => ({ id, ...JSON.parse(fs.readFileSync(path.join(base, out, 'findings', id, 'info.json'), 'utf8')) }));
+const shown = (out, cats) => { for (const f of read(out)) if (cats.includes(f.category)) assert.deepStrictEqual([f.reproduces, f.script], ['clean', { shows: 'yes' }], `${f.id}\n${said}`); };
+
+test('a call that needs its options right is built from what the source reads', { timeout: 200000 }, () => {
+  const strict = pkg('strict', `${WRAPPER}
+    function check(o) { for (const k of ['name', 'list']) if (!o[k]) throw new Error(k + ' is required'); if (!Array.isArray(o.list)) throw new Error('list must be an array'); }
+    exports.publish = (o, cb) => {
+      check(o);
+      if (!['dev', 'live'].includes(o.stage)) throw new Error('unknown stage');
+      if (!fs.existsSync(o.input)) throw new Error('no such file');
+      for (const x of o.list) exec('ship ' + x, cb);
+    };`);
+  finds(['--auto', strict], 'strict-out', ['exec'], 60);
+  shown('strict-out', ['exec', 'cmd']);
+  const kept = pkg('kept', `${WRAPPER}
+    module.exports = class Blame {
+      constructor(type, args) { this.type = type; this.args = args; }
+      async file(name) { if (this.type !== 'git') throw new Error('only git'); return new Promise((r) => exec('git blame ' + this.args, r)); }
+    };`);
+  finds(['--auto', kept], 'kept-out', ['exec'], 60);
+  shown('kept-out', ['exec', 'cmd']);
+});
+
+test('branches for another system run here too, and the repro says which', { timeout: 200000 }, () => {
+  const other = process.platform === 'freebsd' ? 'sunos' : 'freebsd';
+  const dir = pkg('abroad', `${WRAPPER}
+    const there = process.platform === '${other}';
+    exports.stat = (pid, cb) => { if (!there) return cb(new Error('not here')); exec('ps -o pid ' + pid, cb); };`);
+  finds(['--auto', dir], 'abroad-out', ['exec'], 60);
+  shown('abroad-out', ['exec', 'cmd']);
+  const [f] = read('abroad-out').filter((x) => x.category === 'exec');
+  assert.match(f.mode, new RegExp(`@${other}\\|`));
+  assert.ok(fs.readFileSync(path.join(base, 'abroad-out', 'findings', f.id, 'repro.mjs'), 'utf8').includes(`value: '${other}'`));
+});
+
+test('a command that needs what another one printed is reached', { timeout: 100000 }, () => {
+  const dir = pkg('relay', `${WRAPPER}
+    exports.free = (port, cb) => exec('lsof -t -i :' + parseInt(port, 10), (e, out) => {
+      const pid = String(out).trim().split('\\n')[0];
+      if (!pid) return cb(new Error('nobody there'));
+      exec('kill ' + pid + ' # ' + port, cb);
+    });`);
+  finds(['--auto', dir], 'relay-out', ['exec'], 60);
+  shown('relay-out', ['exec', 'cmd']);
+});
+
+test('a server the package starts by itself gets requests, and a careful one is silent', { timeout: 200000 }, () => {
+  const SERVER = (file) => `${WRAPPER}
+    const http = require('http'), path = require('path');
+    const root = path.join(__dirname, 'public');
+    http.createServer((req, res) => {
+      const file = ${file};
+      if (file === null) { res.statusCode = 403; return res.end(); }
+      fs.exists(file, (yes) => {
+        if (!yes) { res.statusCode = 404; return res.end(); }
+        fs.createReadStream(file).on('error', () => res.end()).pipe(res);
+      });
+    }).listen(8888);`;
+  finds(['--auto', pkg('served', SERVER("root + req.url.split('?')[0]"))], 'served-out', ['path'], 60);
+  const [f] = read('served-out').filter((x) => x.category === 'path');
+  assert.strictEqual(f.mode, '>listen|http');
+  assert.strictEqual(f.reproduces, 'clean');
+  const safe = pkg('served-safe', SERVER("((p) => p === root || p.startsWith(root + path.sep) ? p : null)(path.join(root, path.normalize('/' + req.url.split('?')[0])))"));
+  assert.deepStrictEqual(fuzz(['--auto', safe, '--time', '10'], path.join(base, 'served-safe-out')), [], said);
+});
+
+test('a message with a line break cannot end the comment it sits in', { timeout: 100000 }, () => {
+  const dir = pkg('breaks', `exports.parse = (s) => { if (typeof s === 'string' && s.includes('\\r')) setImmediate(() => { throw new TypeError('bad text "' + s.slice(0, 20) + '"'); }); return 1; };`);
+  finds(['--auto', dir], 'breaks-out', ['async'], 60);
+  for (const f of read('breaks-out')) {
+    const head = fs.readFileSync(path.join(base, 'breaks-out', 'findings', f.id, 'repro.mjs'), 'utf8').split('import ')[0];
+    assert.ok(!/[\r\u2028\u2029]/.test(head), head);
+    assert.deepStrictEqual(f.script, { shows: 'yes' }, f.id);
+  }
 });

@@ -1,6 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const probe = require('../lib/probe');
 const { instrument, Table } = require('../lib/instrument');
@@ -179,6 +181,8 @@ test('strings made from a regex match it', () => {
     assert.ok(out.length && out.every((s) => re.test(s)), String(re));
   }
   assert.ok(pumps('^(a+)+$', r).some(([, u]) => /^a+$/.test(u)));
+  assert.deepStrictEqual(pumps('^data:(.*?),(.*?)(?:#(.*))?$', r)[0], ['data:', ',']);
+  assert.ok(!pumps('^([^,]*),$', r).some(([, u]) => u === ','));
 });
 
 test('resize keeps a length field true', () => {
@@ -238,6 +242,8 @@ test('a request the way a middleware sees it', async () => {
 test('paths that leave the machine', () => {
   const { remote } = require('../lib/detect');
   for (const p of ['//host/share', '\\\\host\\share\\f', '\\\\.\\pipe\\x', 'CON', 'a/con.txt', 'nul:']) assert.ok(remote(p), p);
+  assert.ok(remote(new URL('file://host/share/f')));
+  for (const u of ['file:///home/a/b.mjs', 'file:///C:/a/b.mjs']) assert.ok(!remote(new URL(u)), u);
   for (const p of ['/a/b', 'a//b', './con/x', 'console.txt', 'C:\\a\\b', '../x']) assert.ok(!remote(p), p);
 });
 
@@ -482,4 +488,112 @@ test('a redirect that only lets its own site through stays quiet however its hos
   };
   for (const t of ['//self.invalid/x', '//sel%66.invalid/x', '//self.inv\talid/x']) assert.strictEqual(kept(own, t), false, t);
   for (const t of ['/\\evil.example/x', '/\\ev%69l.example/x', '/\\atta\tcker.example/']) assert.strictEqual(kept(loose, t), true, t);
+});
+
+test('the comparison hooks look like the built-ins they replace and leave nothing behind', () => {
+  const names = ['startsWith', 'endsWith', 'includes', 'indexOf', 'lastIndexOf', 'split'];
+  const was = names.map((n) => Object.getOwnPropertyDescriptor(String.prototype, n));
+  const text = (f) => Function.prototype.toString.call(f);
+  probe.startLog();
+  for (const n of names) {
+    const f = String.prototype[n];
+    assert.notStrictEqual(f, was[names.indexOf(n)].value, n);
+    assert.strictEqual(f.name, n);
+    assert.strictEqual(f.length, was[names.indexOf(n)].value.length, n);
+    assert.strictEqual(text(f), text(was[names.indexOf(n)].value), n);
+    assert.strictEqual('prototype' in f, false, n);
+    assert.strictEqual(Object.getOwnPropertyDescriptor(String.prototype, n).enumerable, false, n);
+  }
+  assert.strictEqual('a,b'.split(',').length, 2);
+  assert.deepStrictEqual(probe.leftover().filter((x) => x.startsWith('String.')), names.map((n) => `String.prototype.${n}`));
+  names.forEach((n, i) => assert.deepStrictEqual(Object.getOwnPropertyDescriptor(String.prototype, n), was[i], n));
+  assert.deepStrictEqual(probe.leftover(), []);
+  assert.strictEqual(text(Function.prototype.toString), 'function toString() { [native code] }');
+});
+
+test('the sink hooks keep the name, length and source of what they wrap', () => {
+  const fs = require('fs');
+  const cp = require('child_process');
+  const real = [fs.readFileSync, cp.execSync, fs.writeFile];
+  const before = real.map((f) => [f.name, f.length, Function.prototype.toString.call(f)]);
+  detect.install(() => process.cwd());
+  assert.deepStrictEqual([fs.readFileSync, cp.execSync, fs.writeFile].map((f, i) => f !== real[i]), [true, true, true]);
+  const after = [fs.readFileSync, cp.execSync, fs.writeFile].map((f) => [f.name, f.length, Function.prototype.toString.call(f)]);
+  assert.deepStrictEqual(after, before);
+  assert.strictEqual(Object.getOwnPropertyDescriptor(fs, 'readFileSync').enumerable, true);
+});
+
+test('a repro is judged by what it shows when run on its own', () => {
+  const { judge } = require('../lib/check');
+  const r = (x) => ({ out: '', err: '', hits: [], code: 0, timedOut: false, ms: 5, ...x });
+  const crash = { category: 'crash', message: "TypeError: Cannot read properties of undefined (reading 'length')" };
+  assert.strictEqual(judge({ category: 'hang' }, r({ timedOut: true, code: null })).shows, 'yes');
+  assert.strictEqual(judge({ category: 'hang' }, r({})).shows, 'no');
+  assert.strictEqual(judge({ category: 'hang' }, r({ ms: 2500 }), 1000).shows, 'yes');
+  assert.strictEqual(judge(crash, r({ code: 1, err: "file:///x/.check.mjs:5\nTypeError: Cannot read properties of undefined (reading 'length')\n    at f" })).shows, 'yes');
+  assert.match(judge(crash, r({ code: 1, err: 'TypeError: pick(...) is not a function' })).why, /stops with TypeError: pick/);
+  assert.strictEqual(judge(crash, r({})).shows, 'no');
+  assert.strictEqual(judge(crash, r({ code: 1, err: "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x'" })).shows, 'cannot run');
+  assert.strictEqual(judge({ category: 'pollution' }, r({ out: 'result: {}\npolluted: Object.prototype["x"] = 1\n' })).shows, 'yes');
+  assert.strictEqual(judge({ category: 'proto' }, r({ out: 'result: {}' })).shows, 'runs');
+  assert.strictEqual(judge({ category: 'proto' }, r({ code: 1, err: 'RangeError: boom' })).shows, 'stops');
+  assert.strictEqual(judge({ category: 'exec' }, r({ hits: ['exec'] })).shows, 'yes');
+  assert.strictEqual(judge({ category: 'exec' }, r({ hits: ['path'] })).shows, 'no');
+  assert.strictEqual(judge({ category: 'proto' }, r({ code: 1, err: 'Error: Access to this API has been restricted\n  code: \'ERR_ACCESS_DENIED\'' })).shows, 'not checked');
+});
+
+test('asking whether the input holds a text as it is takes time in line with its length', () => {
+  const { K } = require('../lib/probe');
+  require('../lib/detect');
+  const was = { run: K.run, guess: K.guess };
+  K.guess = true;
+  try {
+    K.run = { input: Buffer.from('{"a":"x\\ty","b":"ls \\"q\\""}'), given: null };
+    assert.ok(K.verbatim('x\ty'));
+    assert.ok(K.verbatim('ls "q"'));
+    assert.ok(!K.verbatim('ls q'));
+    K.run = { input: Buffer.from('\\"'.repeat(1 << 17)), given: null };
+    const t0 = performance.now();
+    assert.ok(!K.verbatim('not there'));
+    assert.ok(performance.now() - t0 < 1000);
+  } finally { Object.assign(K, was); }
+});
+
+test('what a call asks for is read from the source: options, lists, files, choices and callbacks', () => {
+  const asks = require('../lib/asks');
+  const file = path.join(os.tmpdir(), `fz-asks-${process.pid}.js`);
+  fs.writeFileSync(file, `
+    const by = { port: 1, pid: 2 };
+    function check(o) { if (!o.host) throw new Error('host'); }
+    exports.publish = (o, cb) => { check(o); if (!Array.isArray(o.list)) throw 1; for (const x of o.list) x.name.trim(); cb(o['deep-key'].inner); };
+    exports.find = (kind, value) => by[kind](value);
+    exports.read = (p, cb) => require('fs').exists(p, () => cb());
+    exports.Box = class { constructor(o) { this.o = Object.assign({}, o); } open() { return this.o.binary; } put(list) { return list.map((x) => x); } };`);
+  try {
+    const m = require(file), known = asks.survey([file]);
+    const lists = (f) => asks.lists(asks.forCall(f, known));
+    assert.deepStrictEqual(lists(m.publish)[0], [{ host: 'localhost', list: [{ name: 'a' }], 'deep-key': { inner: 'a' } }]);
+    assert.deepStrictEqual(lists(m.find).map((a) => a[0]), ['port', 'pid']);
+    assert.deepStrictEqual(lists(m.read), [['package.json'], ['.']]);
+    const told = asks.forClass(m.Box, [['open', m.Box.prototype.open], ['put', m.Box.prototype.put]], known);
+    assert.deepStrictEqual(asks.lists(told.ctor), [[{ binary: 'a' }]]);
+    assert.deepStrictEqual(asks.lists(told.methods.get('put')), [[['a']]]);
+  } finally { fs.rmSync(file, { force: true }); }
+});
+
+test('broken JSON is told from good JSON without recursion, exactly as JSON.parse does', () => {
+  const { deep, mistake } = require('../lib/json');
+  const r = makeRng(3);
+  const bits = ['[', ']', '{', '}', ',', ':', '"a"', '"\\u00e9"', '"\\x"', '1', '-0.5e3', '01', 'true', 'nul', ' ', '"', '[]', '{}', '"k":1', '[1,2]', '{"a":[]}'];
+  for (let i = 0; i < 20000; i++) {
+    const s = Array.from({ length: 1 + r.int(8) }, () => r.pick(bits)).join('');
+    let ok = true;
+    try { JSON.parse(s); } catch (e) { ok = false; }
+    assert.strictEqual(mistake(s) === -1, ok, s);
+  }
+  const nested = '[[],'.repeat(20000);
+  assert.ok(deep(nested));
+  assert.ok(!deep('[1,2,[3]]'));
+  assert.strictEqual(mistake(`${nested}1${']'.repeat(20000)}`), -1);
+  assert.ok(mistake(`${nested}"" ""`) > 0);
 });
