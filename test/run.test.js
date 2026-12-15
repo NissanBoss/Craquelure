@@ -1106,7 +1106,7 @@ test('a regex the package puts together is pumped like one written whole', { tim
     const whole = new RegExp('^((?:\\\\d+)?\\\\.?\\\\d+) *(' + units.join('|') + ')?$', 'i');
     module.exports = function span(s) { if (typeof s !== 'string') return 0; const m = whole.exec(s); return m ? parseFloat(m[1]) : 0; };`);
   const out = path.join(base, 'built-out');
-  const found = new Set(fuzz(['--auto', dir, '--time', '8', '--until', 'complexity'], out));
+  const found = new Set(fuzz(['--auto', dir, '--time', '40', '--until', 'complexity'], out));
   assert.ok(found.has('complexity'), said);
   const at = path.join(out, 'findings');
   const { script } = JSON.parse(fs.readFileSync(path.join(at, fs.readdirSync(at).find((d) => d.startsWith('complexity')), 'info.json')));

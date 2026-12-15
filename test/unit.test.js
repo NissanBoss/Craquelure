@@ -172,6 +172,11 @@ test('growth needs both size and agreement', () => {
   assert.ok(guided.growth(runs((n) => n * n / 1e6)).exponent > 1.9);
   assert.strictEqual(guided.growth(runs((n) => n / 100)), null);
   assert.strictEqual(guided.growth(runs((n) => n * n / 1e9)), null, 'quadratic but too small to matter');
+  const timed = (...ms) => ms.map((x, i) => ({ len: 1024 << i, ms: x, total: 5 }));
+  const busy = [timed(1.6, 14.8, 30.9, 177.8, 496.1), timed(1.5, 10.1, 92, 121.4, 416), timed(1.6, 10.9, 48, 119.3, 410.8)];
+  assert.ok(busy.every((x) => guided.growth(x) === null));
+  assert.ok(guided.growth(guided.least(busy)).exponent > 1.7, 'what a busy machine adds is left out');
+  assert.strictEqual(guided.growth(guided.least([timed(10, 20, 40, 160, 640), timed(10, 80, 60, 80, 160), timed(10, 20, 40, 80)])), null, 'a size that not every try reached does not count');
 });
 
 test('strings made from a regex match it', () => {

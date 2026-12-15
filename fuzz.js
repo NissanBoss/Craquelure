@@ -995,9 +995,11 @@ class Session {
     try {
       const shrunk = await this.shrinkPump(p, mode, runner);
       let again = null;
+      const tried = [];
       for (let i = 0; i < 3 && !again; i++) {
         await runner.restart();
-        again = await this.grows(shrunk, mode, runner);
+        await runner.settled();
+        again = await this.grows(shrunk, mode, runner, this.o.slow, tried);
       }
       if (!again) { this.flaky++; return; }
       const last = again.list[again.runs.length - 1];
@@ -1009,11 +1011,16 @@ class Session {
     } finally { this.inflight.delete(key); }
   }
 
-  async grows(p, mode, runner, stop = this.o.slow) {
+  async grows(p, mode, runner, stop = this.o.slow, tried = []) {
     const list = guided.series(p, this.o.deepLen);
     const r = await this.curve(list, mode, runner, stop);
-    const g = r.runs && guided.growth(r.runs);
-    return g ? { g, runs: r.runs, list } : null;
+    if (!r.runs) return null;
+    tried.push(r.runs);
+    for (const runs of [r.runs, guided.least(tried)]) {
+      const g = guided.growth(runs);
+      if (g) return { g, runs, list };
+    }
+    return null;
   }
 
   async curve(list, mode, runner, stop) {
