@@ -26,7 +26,7 @@ one() {
 }
 export -f one
 export SB W
-for class in prototype-pollution redos; do
+for class in ${CLASSES:-prototype-pollution redos command-injection code-injection path-traversal}; do
   for e in $(ls $SB/$class); do [ -f $SB/$class/$e/package.json ] && echo "$class $e vuln" && echo "$class $e fixed"; done
 done | xargs -P 8 -L 1 bash -c 'one $0 $1 $2'
 echo vuln $(ls -d $W/vuln/*/*/ok 2>/dev/null | wc -l) fixed $(ls -d $W/fixed/*/*/ok 2>/dev/null | wc -l)

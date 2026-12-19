@@ -4,13 +4,13 @@ A coverage-guided fuzzer for JavaScript libraries, built to audit them and hand
 the maintainer a ten-line reproducer.
 
 For fuzzing an npm package without writing a harness, it is the best option
-there is: on the prototype pollution and ReDoS cases of the public
+there is. On the public
 [SecBench.js](https://github.com/cristianstaicu/SecBench.js) benchmark it
-confirms 163 published vulnerabilities to the 53 of
-[Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js), the only
-other maintained coverage-guided fuzzer for Node, and makes fewer false reports
-on the fixed versions (2 to 3). How that was measured, and where Jazzer still
-wins, is under Measured.
+confirms 163 published prototype pollution and ReDoS vulnerabilities to the 53
+of [Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js), the only
+other maintained coverage-guided fuzzer for Node, and 227 command injection,
+code injection and path traversal ones to 3. How that was measured, and where
+Jazzer still wins, is under Measured.
 
 Craquelure is the web of fine cracks in the varnish of an old painting: from a
 few steps away the picture looks perfect, up close the cracks tell a restorer
@@ -31,10 +31,10 @@ serious one: libFuzzer underneath and injection detectors, but it needs a
 harness written by hand, a native binary, and by default it is looking for
 exceptions and stops at the first one. Here an exception is noise, the session
 goes on after each finding, and the bugs that count are the ones that throw
-nothing. On the prototype pollution and ReDoS cases of
-[SecBench.js](https://github.com/cristianstaicu/SecBench.js), a public set of
-published npm vulnerabilities, it confirms three times as many as Jazzer.js
-given a generic harness: 163 against 53 (see Measured). [jsfuzz](https://github.com/fuzzitdev/jsfuzz) is archived.
+nothing. On [SecBench.js](https://github.com/cristianstaicu/SecBench.js), a
+public set of published npm vulnerabilities, it confirms 163 prototype
+pollution and ReDoS cases against 53 for Jazzer.js given a generic harness, and
+227 injection and path traversal cases against 3 (see Measured). [jsfuzz](https://github.com/fuzzitdev/jsfuzz) is archived.
 [fast-check](https://github.com/dubzzz/fast-check) is excellent at properties
 you write yourself; this tool finds the properties the package already keeps
 and checks those. [eslint-plugin-security](https://github.com/eslint-community/eslint-plugin-security)
@@ -653,6 +653,49 @@ not counted. And reproducers that called the wrong function were fixed
 number above is from the second run, with Jazzer's reports judged by the same
 replay.
 
+The injection and path cases were measured the same way: 96 command injection,
+40 code injection and 169 path traversal versions that still install, and 36,
+20 and 16 fixed ones. These packages run shell commands and start servers, so
+every case ran in a network of its own with nothing but loopback, without the
+host's drives, and capped at 1 GB. A report counts if its input, replayed in a
+plain `node` with a separate watcher, puts the mark of either tool where it
+does harm: a name in code that compiles (not inside a string or a comment), the
+start of a shell command (not an argument), or a path outside both the working
+folder and the package.
+
+- Command injection: 66 of 96 here, 59 of them in the file the advisory names;
+  1 with Jazzer. Jazzer reported 48. In every one of the 40 whose input
+  replays, its mark does reach a shell command, but as an argument
+  (`ls jaz_zer`), which only proves the input reaches the command. Counted by
+  what each tool reports, Jazzer has 48 and this tool 70.
+- Code injection: 19 of 40 here, 14 in the named file; 2 with Jazzer, which
+  reported 9.
+- Path traversal: 142 of 169 here, 101 in the named file; none with Jazzer,
+  which reported 1. Most of these packages are file servers, and a generic
+  harness that calls exported functions never sends them a request.
+- Reports that did not replay: 16 here on the vulnerable versions, 55 with
+  Jazzer.
+- On the fixed versions, 14 reports here still replay and 3 do not; Jazzer made
+  9 and none replays. The 14 are being looked at one by one and are not named
+  here until their maintainers have heard of them.
+
+For comparison, 0.4.0 on the same cases confirms 65
+(62 in the named file), 16 (10) and 10 (3). Path traversal is the jump. 0.4.0
+handed a server requests no real server lets through, a method like `T`, a
+path without the leading `/`, HTTP/1.1 without `Host`, and 136 of its 146 path
+reports did not replay from a socket. It now builds only requests
+that Node's own parser accepts, checked against a real server line by line. The
+small drop on the named file in command injection, 62 to 59, is within what one
+seed moves.
+
+Three things changed during this test. The first try ran both tools without
+the network sandbox; a package opened a browser tab on the host and 38 of
+Jazzer's path cases failed because another case held port 8888, so all of
+Jazzer's path cases were run again isolated. Jazzer's command and code cases
+were not, and nothing in them depends on the network. And the watcher first
+blocked loopback too, which threw away every report that talks to its own
+server; it now lets loopback through, for both tools.
+
 A harness written by hand for each package would help Jazzer; these numbers are
 what each tool does with no more than the package. The scripts are in
 [`bench/secbench`](bench/secbench), to run it again.
@@ -788,8 +831,8 @@ and path cases of SecBench.js have to be called (options with required fields,
 lists, constructors that keep their arguments, other platforms, servers that
 start by themselves), one worker, 20 seconds: 4 of 24 with 0.3.1, 24 of 24 now.
 They are in `bench/calls`. They are planted and the tool was improved while
-looking at them, so this says those ways are covered, not how many of the
-published bugs it finds; that has not been measured.
+looking at them, so this says those ways are covered; how many of the published
+bugs it finds is the SecBench.js measurement above.
 
 Against [Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js) 4.0.0
 in `--sync` mode, one process each, same seeds. On a JSON tokenizer, 30

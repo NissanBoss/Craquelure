@@ -4,7 +4,7 @@ const path = require('path');
 const [out, cls, entry, pkg] = process.argv.slice(2);
 const home = process.env.SB_HOME || path.join(require('os').homedir(), 'secbench');
 const meta = require(path.join(home, 'SecBench.js', cls, entry, 'package.json'));
-const want = cls === 'redos' ? ['hang', 'complexity'] : ['pollution'];
+const want = { redos: ['hang', 'complexity'], 'prototype-pollution': ['pollution'], 'command-injection': ['exec', 'cmd', 'code'], 'code-injection': ['exec', 'cmd', 'code'], 'path-traversal': ['path'] }[cls];
 const [file, line] = String(meta.sink || '').split(':');
 const at = `${pkg}/${file}:${line}:`;
 const dir = path.join(out, 'findings');

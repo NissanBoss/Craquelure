@@ -238,10 +238,24 @@ test('only the rules a name calls for', () => {
 
 test('a request the way a middleware sees it', async () => {
   const web = require('../lib/web');
-  const out = await web.call((req, res) => { res.setHeader('X-A', req.headers.a); res.end(req.url); }, Buffer.from('GET /p HTTP/1.1\nA: b\n\n'));
+  const out = await web.call((req, res) => { res.setHeader('X-A', req.headers.a); res.end(req.url); }, Buffer.from('GET /p HTTP/1.1\nHost: h\nA: b\n\n'));
   assert.deepStrictEqual([out.status, out.headers['x-a'], out.body], [200, 'b', '/p']);
+  for (const line of ['T ../x HTTP/1.1', 'GET ../x HTTP/1.1', 'GET /x', 'GET /x HTTP/2.0', 'CONNECT h:80 HTTP/1.1']) {
+    await assert.rejects(async () => web.call((req, res) => res.end(), Buffer.from(`${line}\nHost: h\n\n`)), line);
+  }
+  await assert.rejects(async () => web.call((req, res) => res.end(), Buffer.from('GET /x HTTP/1.1\n\n')));
+  await web.call((req, res) => res.end(), Buffer.from('GET /x HTTP/1.0\n\n'));
   assert.ok(web.takesRequest((req, res, next) => {}));
   assert.ok(!web.takesRequest((text, opts) => {}));
+});
+
+test('a way out of the code around a mark, wherever it lands', () => {
+  const { escapes } = require('../lib/follow');
+  const { codeInjected } = require('../lib/detect');
+  for (const src of ['f({a:"zqmk"});', 'f({zqmk:1});', 'x = [`${a} zqmk`]', 'g(function () { zqmk });', 'v = o.zqmk', '// zqmk\nh()', "eval('(function(){ zqmk })')"]) {
+    const at = src.indexOf('zqmk');
+    assert.ok(escapes(src, at).some((p) => codeInjected(src.slice(0, at) + p + src.slice(at + 4))), src);
+  }
 });
 
 test('paths that leave the machine', () => {

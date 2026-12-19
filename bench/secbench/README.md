@@ -1,7 +1,7 @@
 # The SecBench.js comparison
 
-These are the scripts behind the numbers in the main README: the prototype
-pollution and ReDoS cases of [SecBench.js](https://github.com/cristianstaicu/SecBench.js),
+These are the scripts behind the numbers in the main README: the cases of
+[SecBench.js](https://github.com/cristianstaicu/SecBench.js),
 each vulnerable version and its fixed one, fuzzed by Craquelure and by
 [Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js) 4.0.0 for 60
 seconds, one process, seed 1. Every finding of either tool is then replayed in
@@ -30,6 +30,43 @@ Everything is written under `$SB_HOME`, `~/secbench` by default.
 
 `judge.js` reads one output folder of Craquelure. `jreplay.cjs` runs one
 Jazzer.js input through its harness.
+
+## The injection and path cases
+
+The command injection, code injection and path traversal cases run with the
+same scripts. `CLASSES` picks the classes and `TAG` names the results file:
+
+    CLASSES="command-injection code-injection path-traversal" bash setup.sh
+    CLASSES="command-injection code-injection path-traversal" TAG=-inj P=4 bash run.sh vuln
+
+These packages run shell commands and start servers, and Jazzer.js lets them.
+On the first try one of them opened a browser tab on the host, several file
+servers listened on every interface, and 38 path cases failed because the
+previous case still held port 8888. Every case now runs through `WRAP`, which
+gives it its own network with nothing but loopback, hides `/mnt` (the Windows
+drives under WSL) and caps it at 1 GB and 200 processes:
+
+    WRAP="systemd-run --user --scope -q -p MemoryMax=1G -p MemorySwapMax=0 -p TasksMax=200 bwrap --dev-bind / / --tmpfs /mnt --unshare-net --die-with-parent"
+
+`RESUME=1` lets `jrun.sh` carry on from its results file. `NAME` gives
+Craquelure's output folder another name, so two versions can be measured side by
+side.
+
+`bash iconfirm.sh` replays the reports of both tools in plain `node` with
+`sinks.cjs` loaded, from an empty folder two levels down, under the same `WRAP`.
+`sinks.cjs` watches the sinks and counts the two marks, `fzcanary` and Jazzer's
+`jaz_zer`, by the same rules:
+
+- code: the mark is a name when the text is split into JavaScript tokens (not
+  inside a string, a template or a comment), and the whole text compiles;
+- command: the mark starts a command of its own once the shell has split the
+  line, not an argument and not quoted;
+- path: the path with the mark resolves outside both the working folder and the
+  package.
+
+A report is at the sink if the stack names the file the advisory names. A
+connection to anything but loopback is blocked and noted. `TOOLS`, `WHICHES`
+and `ICLASSES` narrow what it replays.
 
 ## What is fair and what is not
 
