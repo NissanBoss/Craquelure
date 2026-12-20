@@ -1113,6 +1113,20 @@ test('a regex the package puts together is pumped like one written whole', { tim
   assert.ok(script.shows === 'runs', JSON.stringify(script));
 });
 
+test('a regex reached only from the hundredth export, or handed back by one, is pumped', { timeout: 150000 }, () => {
+  const dir = pkg('many', `const api = {};
+    api.ansi = () => /\\u001b[[;]*(?:;\\d*)*m/g;
+    for (let i = 0; i < 120; i++) api['size' + i] = (s) => String(s).length > i;
+    api.shout = (opts) => /[A-Z]{2,}[a-z]/.test(String(opts && opts.text !== undefined ? opts.text : opts)) ? 'mixed' : 'plain';
+    module.exports = api;`);
+  const out = path.join(base, 'many-out');
+  fuzz(['--auto', dir, '--time', '60'], out);
+  const at = path.join(out, 'findings');
+  const modes = fs.readdirSync(at).filter((d) => d.startsWith('complexity')).map((d) => JSON.parse(fs.readFileSync(path.join(at, d, 'info.json'), 'utf8')).mode);
+  assert.ok(modes.some((m) => m.startsWith('shout')), `${modes}\n${said}`);
+  assert.ok(modes.includes('ansi()>test|re'), `${modes}\n${said}`);
+});
+
 test('a hang is handed over with the input that hangs, not the one it was made from', { timeout: 100000 }, () => {
   const dir = pkg('variant', `module.exports = function read(s) {
     if (typeof s !== 'string') throw new TypeError('text');

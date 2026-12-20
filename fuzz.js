@@ -347,6 +347,9 @@ class Session {
     this.broken = new Set();
     this.batchSize = 8;
     this.aimed = new Map();
+    this.shot = new Set();
+    this.aims = [];
+    this.aimAt = 0;
   }
 
   async seeds() {
@@ -782,7 +785,7 @@ class Session {
     const e = this.toCompare.pop();
     const known = this.asked.get(e.mode) || new Map();
     this.asked.set(e.mode, known);
-    const { pairs, reached, inputs, asked } = await runner.compares(e, Object.fromEntries([...known].map(([at, ks]) => [at, [...ks]])));
+    const { pairs, rx, reached, inputs, asked } = await runner.compares(e, Object.fromEntries([...known].map(([at, ks]) => [at, [...ks]])));
     const grew = new Set();
     for (const [at, k] of asked) {
       const keys = known.get(at) || new Set();
@@ -797,6 +800,7 @@ class Session {
     for (const bytes of inputs) if (bytes.length <= this.o.maxLen) this.queue.push({ bytes, mode: e.mode, ops: [], parent: e });
     for (const [, k] of asked) if (k.length > 1 && k.length <= 32) this.mut.learn(Buffer.from(k));
     this.execs++;
+    for (const [source, , subject] of rx) this.aim(e.mode, e.bytes, source, subject);
     if (reached.length) this.toFollow.push({ e, reached });
     for (const bytes of guided.replacements(e.bytes, pairs)) {
       if (bytes.length <= this.o.maxLen) this.queue.push({ bytes, mode: e.mode, ops: [], parent: e });
@@ -805,6 +809,28 @@ class Session {
       for (const v of [x, y]) if (typeof v === 'string' && v.length > 1 && v.length <= 32) this.mut.learn(Buffer.from(v));
     }
     if (this.queue.length > 8192) this.queue.splice(0, this.queue.length - 8192);
+  }
+
+  aim(mode, bytes, source, subject) {
+    const key = `${mode}|${source}`;
+    if (this.shot.has(key) || this.shot.size > 400 || !regexgen.risky(source)) return;
+    const plans = regexgen.aim(bytes, subject, source, this.rng, /\|(json|args|life)$/.test(mode));
+    if (!plans.length) return;
+    this.shot.add(key);
+    const stars = regexgen.stars(source);
+    const at = this.aims.findIndex((a) => a.stars < stars);
+    this.aims.splice(at < 0 ? this.aims.length : at, 0, { mode, plans, stars });
+  }
+
+  nextAim() {
+    while (this.aims.length) {
+      const i = this.aimAt++ % this.aims.length;
+      const a = this.aims[i];
+      const p = a.plans.shift();
+      if (!a.plans.length) this.aims.splice(i, 1);
+      if (p) return { p, mode: a.mode };
+    }
+    return null;
   }
 
   async follow(runner) {
@@ -822,11 +848,11 @@ class Session {
   async pump(runner) {
     const t0 = Date.now();
     await this.pumpOnce(runner);
-    runner.nextPump = Date.now() + Math.max(this.rePumps.length ? 10 : this.toPump.length ? 100 : 400, 5 * (Date.now() - t0));
+    runner.nextPump = Date.now() + Math.max(this.rePumps.length || this.aims.length ? 10 : this.toPump.length ? 100 : 400, 5 * (Date.now() - t0));
   }
 
   async pumpOnce(runner) {
-    const planned = this.rePumps.pop();
+    const planned = this.nextAim() || this.rePumps.pop();
     const e = planned ? { mode: planned.mode } : this.toPump.length ? this.toPump.pop() : this.pick();
     const had = this.findings.size;
     let promising = false;
@@ -1126,6 +1152,7 @@ class Session {
       for (const list of each) if (list[k]) for (const mode of texts) this.rePumps.push({ p: list[k], mode });
     }
     this.rePumps.reverse();
+    for (const a of info.aims || []) if (this.modes.includes(a.mode)) this.aim(a.mode, a.bytes, a.source, a.subject);
     for (const t of info.payloads) user.push(dict.toBytes(t));
     if (o.auto) seeds.splice(0, seeds.length, ...info.seeds.map((x) => item(x, this.modes[0])));
     const whole = new Set([...PAYLOADS.sandbox, ...PAYLOADS.env]);

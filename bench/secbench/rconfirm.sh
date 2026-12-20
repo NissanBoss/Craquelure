@@ -2,7 +2,7 @@ set -u
 export SB_HOME=${SB_HOME:-$HOME/secbench}
 S=$(cd "$(dirname "$0")" && pwd)
 W=$SB_HOME/work
-R=$SB_HOME/rconfirmed.tsv
+R=$SB_HOME/rconfirmed${TAG:-}.tsv
 : > $R
 judge() {
   out=$1; sinkpat=$2
@@ -20,18 +20,19 @@ for which in vuln fixed; do
     sf=${sink%%:*}; rest=${sink#*:}; sl=${rest%%:*}
     pat=""; [ -n "$sf" ] && [ "$which" = vuln ] && pat="/node_modules/$pkg/$sf:$sl:"
     ours=-
-    for f in $d/out-ours/findings/hang-* $d/out-ours/findings/complexity-*; do
+    for f in $d/out-${NAME:-ours}/findings/hang-* $d/out-${NAME:-ours}/findings/complexity-*; do
       [ -f $f/repro.mjs ] || continue
       (cd $f && node -e "
         const fs=require('fs');let s=fs.readFileSync('repro.mjs','utf8');
         s=s.replace(/'([0-9a-f]+)'\.repeat\((\d+)\)/,(m,u,n)=>\"'\"+u+\"'.repeat(\"+Math.max(+n,Math.floor(200000/u.length))+\")\");
+        s=s.replace(/(\"(?:[^\"\\\\]|\\\\.)*\")\.repeat\((\d+)\)/,(m,u,n)=>u+'.repeat('+Math.max(+n,Math.floor(100000/JSON.parse(u).length))+')');
         fs.writeFileSync('big.mjs',s);")
-      out=$(cd $f && timeout 60 node $S/slowrun.cjs big.mjs 2>/dev/null)
+      out=$(cd $f && ${WRAP:-} timeout 60 node $S/slowrun.cjs big.mjs 2>/dev/null)
       ours=$(best $ours $(judge "$out" "$pat"))
       [ $ours = SINK ] && break
     done
     jz=-
-    for c in $d/timeout-*; do
+    [ "${JZ:-1}" = 0 ] || for c in $d/timeout-*; do
       [ -f "$c" ] || continue
       out=$(cd $d && SB_PKG=$d/node_modules/$pkg timeout 60 node $S/slowrun.cjs $S/jreplay.cjs $c 2>/dev/null)
       jz=$(best $jz $(judge "$out" "$pat"))

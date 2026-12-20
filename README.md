@@ -6,7 +6,7 @@ the maintainer a ten-line reproducer.
 For fuzzing an npm package without writing a harness, it is the best option
 there is. On the public
 [SecBench.js](https://github.com/cristianstaicu/SecBench.js) benchmark it
-confirms 163 published prototype pollution and ReDoS vulnerabilities to the 53
+confirms 184 published prototype pollution and ReDoS vulnerabilities to the 53
 of [Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js), the only
 other maintained coverage-guided fuzzer for Node, and 227 command injection,
 code injection and path traversal ones to 3. How that was measured, and where
@@ -32,7 +32,7 @@ harness written by hand, a native binary, and by default it is looking for
 exceptions and stops at the first one. Here an exception is noise, the session
 goes on after each finding, and the bugs that count are the ones that throw
 nothing. On [SecBench.js](https://github.com/cristianstaicu/SecBench.js), a
-public set of published npm vulnerabilities, it confirms 163 prototype
+public set of published npm vulnerabilities, it confirms 184 prototype
 pollution and ReDoS cases against 53 for Jazzer.js given a generic harness, and
 227 injection and path traversal cases against 3 (see Measured). [jsfuzz](https://github.com/fuzzitdev/jsfuzz) is archived.
 [fast-check](https://github.com/dubzzz/fast-check) is excellent at properties
@@ -490,7 +490,27 @@ generated from the package's regexes. Separately, a piece of an input is
 repeated until the cost shows: that is where `stack` and `complexity` come
 from. Every regex gets its own pieces, also the ones the package puts together
 with `new RegExp(...)`, and after a `.*` the first piece to try is the separator
-that comes next, because that is what makes it start again. A known hang or
+that comes next, because that is what makes it start again.
+
+Pieces made from a regex are worth little if they never reach it. So every
+`.test`, `.exec`, `.match`, `.replace`, `.split` and `.search` in the package
+is watched, and when one of them gets a piece of the input (the whole text, a
+header inside a JSON request, the second argument) the attack built from that
+regex is put exactly where that piece was, escaped if it sits inside a JSON
+string. A regex counts as worth trying when it has two unbounded repeats, or
+one with no `^` before it, which is what makes the engine start again at every
+position. The repeated piece is chosen to overlap with what follows: in
+`[;]*(?:;\d*)*` it is `;`, which both repeats can take, not a character only
+one of them wants. These attacks take turns, so one function with forty regexes
+does not hold up the rest.
+
+Picking functions by coverage leaves out the long tail of a big package:
+lodash exports more than 300 functions, and the slow regex sits behind
+`lowerCase`. Every export is now called a few times while modes are chosen,
+past the first 80 too, and a function whose input reaches a regex no chosen
+mode reaches gets a mode of its own, up to 20 more, the most repeats first. A
+function that hands back a regex, like `ansiRegex()`, gets a mode that tests
+the input against it. A known hang or
 allocation is cut off at once, so an easy bug does not eat the session.
 
 Repeating a piece cannot reach the recursion of a binary container format: each
@@ -634,8 +654,8 @@ for a second or more at up to 100 KB.
 
 - Prototype pollution: 120 of 192 here, 44 with Jazzer. Of the reports each
   tool made on these versions, 2 did not replay here and 2 with Jazzer.
-- ReDoS: 43 of 97 here, 9 with Jazzer. Stopped on the exact line the advisory
-  names: 20 here, 2 with Jazzer.
+- ReDoS: 64 of 97 here (0.6.0, see below), 9 with Jazzer. Stopped on the
+  exact line the advisory names: 29 here, 2 with Jazzer.
 - On the fixed versions, 40 reports here and 14 with Jazzer still replay: fixes
   that left a way around (`constructor.prototype` where only `__proto__` was
   blocked) or another slow path in the same package.
@@ -643,6 +663,20 @@ for a second or more at up to 100 KB.
 - Jazzer found two that this tool missed, both in `decal`, which an earlier run
   with the same settings did find: with one seed each, a few cases come and go
   between runs on either side.
+
+The ReDoS cases were run once more for 0.6.0, alone, after the change
+described under Mutations (the attack goes where the input reaches the regex).
+Same rules, same 60 seconds and seed; Jazzer was not run again, since nothing
+on its side changed. The run above, before that change, had 43 and 20. Now 24
+cases are found that were not, and 3 that were are not (markdown-it, platform
+and slug; with one seed a few come and go). On the fixed versions 25 reports
+replay against 16 before, and 3 do not; like the injection ones below, they are
+being looked at before anything is named. Of the 33 still missed, 3 cannot be
+found by any tool that loads the package, because the slow regex is copied
+into the advisory's own test, and in ramda the regex only runs on engines
+whose `String.prototype.trim` is incomplete, which Node no longer is. Others
+need megabytes (the rule here stops at 100 KB) or a deep path such as
+`axios/lib/utils` that no entry point exports.
 
 Two things were changed after a first run of this test and before the one
 above. A new key on `Object` or `Array` that replaces nothing, and quadratic

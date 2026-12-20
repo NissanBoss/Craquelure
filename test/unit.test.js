@@ -9,7 +9,7 @@ const { instrument, Table } = require('../lib/instrument');
 const detect = require('../lib/detect');
 const oracle = require('../lib/oracles');
 const guided = require('../lib/guided');
-const { generate, pumps } = require('../lib/regexgen');
+const { generate, pumps, risky, aim } = require('../lib/regexgen');
 const { makeRng } = require('../lib/rng');
 const { Mutator } = require('../lib/mutate');
 const report = require('../lib/report');
@@ -188,6 +188,29 @@ test('strings made from a regex match it', () => {
   assert.ok(pumps('^(a+)+$', r).some(([, u]) => /^a+$/.test(u)));
   assert.deepStrictEqual(pumps('^data:(.*?),(.*?)(?:#(.*))?$', r)[0], ['data:', ',']);
   assert.ok(!pumps('^([^,]*),$', r).some(([, u]) => u === ','));
+});
+
+test('a regex attack goes where the input reaches the regex', () => {
+  const r = makeRng(1);
+  assert.ok(risky('\\s+$') && risky('^(a+)+$') && risky('^[^\\s-_](?!.*?[-_]{2,})(.*)[^\\s-_]$'));
+  assert.ok(!risky('^\\s+') && !risky('^abc$') && !risky('^[a*+]+$'));
+  assert.deepStrictEqual(pumps('\\x1b[[;]*(?:;\\d*)*m', r)[0], ['\x1b', ';']);
+  const plans = aim(Buffer.from('{"headers":{"x-for":"a, b"}}'), 'a, b', ' *, *', r, true);
+  assert.ok(plans.length);
+  for (const p of plans) {
+    const sent = JSON.parse(Buffer.concat([p.head, p.unit, p.unit, p.tail]).toString());
+    assert.ok(sent.headers['x-for'].includes(p.unit.toString()));
+  }
+  const quoted = aim(Buffer.from('["a\\nb"]'), 'a\nb', '\\n+x', r, true)[0];
+  assert.ok(JSON.parse(Buffer.concat([quoted.head, quoted.unit, quoted.unit, quoted.tail]).toString())[0].includes('\n\n'));
+  const value = aim(Buffer.from('{"headers":{"x-for":"x"}}'), 'x', ' *, *', r, true)[0];
+  assert.strictEqual(JSON.parse(Buffer.concat([value.head, value.unit, value.tail]).toString()).headers['x-for'], value.unit.toString() + '!');
+  assert.deepStrictEqual(aim(Buffer.from('abc'), 'zzz', 'z+y', r), []);
+});
+
+test('a long repeated argument is written as a repeat', () => {
+  const src = require('../lib/sequence').source(Buffer.from('\nlookup ' + 'h'.repeat(5000) + '.js'));
+  assert.match(src, /call\("lookup", "h"\.repeat\(5000\) \+ "\.js"\);/);
 });
 
 test('resize keeps a length field true', () => {

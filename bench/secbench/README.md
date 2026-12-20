@@ -25,7 +25,8 @@ Everything is written under `$SB_HOME`, `~/secbench` by default.
 5. `bash rconfirm.sh` replays every ReDoS report at about 100 KB in a worker that
    `slowrun.cjs` pauses after one second to read the stack. A report counts if
    it is still running inside the package; it is at the sink if the line is the
-   one the advisory names.
+   one the advisory names. `NAME` and `TAG` pick the output folder and the results
+   file, and `JZ=0` leaves Jazzer's reports alone, for a run of this tool only.
 6. `bash final.sh` prints the numbers.
 
 `judge.js` reads one output folder of Craquelure. `jreplay.cjs` runs one
