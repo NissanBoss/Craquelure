@@ -703,3 +703,36 @@ test('what the project fills in goes where the call has it', async () => {
   assert.throws(() => uses.given(site, 'args', Buffer.from('3')), /not an argument list/);
   assert.deepStrictEqual(uses.siteOf([{ as: 'f(a.js:1)' }, { as: 'f(a.js:1:9)' }], 'f(a.js:1:9)@win32|str'), { as: 'f(a.js:1:9)' });
 });
+
+test('what a function is for goes aside, and the same reach by another way does not', () => {
+  const { aside } = require('../lib/report');
+  const hex = (t) => Buffer.from(t).toString('hex');
+  const code = (mode, input, ran, more) => aside({ category: 'code', mode, hex: hex(input), message: `vm.Script evaluates: ${ran}`, ...more });
+  assert.match(code('new VM|seq', 'run fzcanary()//', 'fzcanary()//'), /what run is for/);
+  assert.match(code('NodeVM.code|args', '["fzcanary",{}]', '(function (exports, require) { fzcanary\n});'), /what code is for|what NodeVM/);
+  assert.match(code('default|str', '${fzcanary()}', 'return function(obj) { __p += (fzcanary()) }', { target: 'lodash.template' }), /template/);
+  assert.strictEqual(code('parse|str', 'fzcanary()//', 'fzcanary()//'), null);
+  assert.strictEqual(code('run|str', 'a";fzcanary()//', 'var x = "a";fzcanary()//"'), null);
+  assert.strictEqual(code('new VM|seq', 'run fzcanary()//', 'fzcanary()//', { called: { outside: true } }), null);
+  const exec = (input, ran) => aside({ category: 'exec', mode: 'default|multi', hex: hex(input), message: `child_process.exec would run: ${ran}` });
+  assert.match(exec('/\0fzcanary', 'fzcanary /'), /name of the program/);
+  assert.match(exec('/\0\'&fzcanary\'', '^"&fzcanary^^" /'), /name of the program/);
+  assert.strictEqual(exec('&fzcanary', 'git log &fzcanary'), null);
+});
+
+test('a line for cmd.exe is read by its own rules, and one for sh by the others', () => {
+  const { spawnSync } = require('child_process');
+  const asked = (file, args) => {
+    const r = spawnSync(process.execPath, ['-e', `
+      const { K, install } = require('./lib/probe'); const cp = require('child_process');
+      K.run.input = Buffer.from('fzcanary'); install(); require('./lib/detect').install(() => [process.cwd()]); K.armed = true;
+      try { cp.spawnSync(${JSON.stringify(file)}, ${JSON.stringify(args)}); } catch (e) {}
+      process.stdout.write(K.hits.map((h) => h.cat).join());`], { cwd: path.join(__dirname, '..'), encoding: 'utf8' });
+    return r.stdout;
+  };
+  assert.strictEqual(asked('cmd.exe', ['/d', '/s', '/c', '". ^"^&fzcanary^""']), '');
+  assert.strictEqual(asked('cmd.exe', ['/d', '/s', '/c', '"echo a & fzcanary"']), 'cmd');
+  assert.strictEqual(asked('sh', ['-c', 'echo "$(fzcanary)"']), 'exec');
+  assert.strictEqual(asked('sh', ['-c', 'echo "$1"', 'sh', '; fzcanary']), '');
+  assert.strictEqual(asked('git', ['-c', '; fzcanary']), '');
+});

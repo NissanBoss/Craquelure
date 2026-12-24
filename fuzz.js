@@ -127,6 +127,7 @@ const QUIET = new Set(['ok', 'known', 'throw', 'internal']);
 const LOOSE = new Set(['hang', 'oom', 'slow', 'crash']);
 const BLIND = new Set(['hang', 'oom', 'crash']);
 const FOLLOWS = 8;
+const FRESH_MS = 8000;
 const loose = (cat, sig) => LOOSE.has(cat) || (cat === 'memory' && /^memory \(/.test(sig || ''));
 const loopOf = (sig) => { const m = /^hang @ ([^ (]\S*)/.exec(sig || ''); return m ? m[1] : null; };
 const sameLoop = (findings, sig) => { const at = loopOf(sig); return at ? [...findings.values()].find((x) => x.cat === 'hang' && loopOf(x.sig) === at) : null; };
@@ -368,7 +369,7 @@ class Session {
   async startRunners(n, warm) {
     if (this.o.auto) warm = [];
     for (let i = 0; i < n; i++) {
-      const r = new Runner({ ...this.o, journal: this.o.journal ? path.join(this.o.out, `.running-${i}`) : null, onLeftover: (l) => this.leftover(l) }, this.hub, this.accept);
+      const r = new Runner({ ...this.o, journal: this.o.journal ? path.join(this.o.out, `.running-${i}`) : null, onLeftover: (l) => this.leftover(l), onMore: (m) => this.more(m) }, this.hub, this.accept);
       r.warm = warm;
       this.runners.push(r);
     }
@@ -755,6 +756,15 @@ class Session {
     if (fresh.length) this.say(`the fuzzer left ${fresh.join(', ')} changed after a run; put back, and nothing was blamed on the package`);
   }
 
+  more({ files, words }) {
+    this.later = this.later || new Set();
+    const fresh = files.filter((f) => !this.later.has(f));
+    if (!fresh.length) return;
+    for (const f of fresh) this.later.add(f);
+    for (const w of words) this.mut.learn(Buffer.from(w));
+    this.say(`the package loaded ${fresh.length} more file${fresh.length === 1 ? '' : 's'} while running; their words are now in the dictionary`);
+  }
+
   nextBatch() {
     const out = [];
     while (out.length < this.batchSize) out.push(this.queue.length ? this.queue.pop() : this.nextInput());
@@ -1077,8 +1087,19 @@ class Session {
     return cur;
   }
 
+  async renew(runner) {
+    const t0 = Date.now();
+    await runner.restart();
+    runner.nextFresh = Date.now() + Math.max(FRESH_MS, 30 * (Date.now() - t0));
+    for (const mode of this.modes) {
+      const own = this.corpus.entries.filter((e) => e.mode === mode && e.bytes.length <= 4096);
+      if (own.length && this.toCompare.length < 24) this.toCompare.push(this.rng.pick(own));
+    }
+  }
+
   async loop(runner) {
     const o = this.o;
+    runner.nextFresh = Date.now() + FRESH_MS;
     while (!this.stop) {
       if (o.runs && this.execs >= o.runs) { this.stop = true; break; }
       if (o.time && Date.now() - this.start >= o.time * 1000) { this.stop = true; break; }
@@ -1087,6 +1108,7 @@ class Session {
         this.mut.maxLen = Math.min(o.maxLen, this.mut.maxLen * 2);
         this.lastNewExec = this.execs;
       }
+      if (o.auto && Date.now() >= runner.nextFresh) await this.renew(runner);
       if (this.toCompare.length && this.queue.length < 2048) await this.replaceOperands(runner);
       if (this.toFollow.length && this.queue.length < 2048 && Date.now() >= (runner.nextFollow || 0)) await this.follow(runner);
       if (o.deepLen && Date.now() >= (runner.nextPump || 0)) await this.pump(runner);
@@ -1181,13 +1203,18 @@ class Session {
       (this.aside ? `aside   ${this.aside.join(', ')}: took the whole process down, so the rest go on without it\n` : '') +
       (info.kept && info.kept.length ? `keeps   ${info.kept.join(', ')}\n` : '') +
       (this.stubs.length ? `missing ${this.stubs.join(', ')}: stood in for; only injection and pollution count in what uses them\n` : '') +
+      (info.unprobed ? `short   ${info.unprobed} ways of calling it were not tried: the package is slow and the time for choosing ran out\n` : '') +
       `inputs  ${seeds.length} seeds, ${resumed.length} resumed, ${extra.length} extra   dict ${user.length} given + ${auto.length} from source`);
     if (this.changes) console.log(this.describeChanges(false).join('\n'));
 
+    const turns = new Map();
+    const turn = (x) => { const n = turns.get(x.mode) || 0; turns.set(x.mode, n + 1); return n >> 2; };
+    const firsts = initial.map((x, at) => ({ x, at, turn: turn(x) })).sort((a, b) => a.turn - b.turn || a.at - b.at).map((y) => y.x);
+    const enough = Date.now() + (o.time ? Math.max(10000, o.time * 400) : Infinity);
     let qi = 0;
     await Promise.all(this.runners.map(async (runner) => {
-      while (qi < initial.length && !this.stop) {
-        const it = initial[qi++];
+      while (qi < firsts.length && !this.stop && Date.now() < enough) {
+        const it = firsts[qi++];
         if (it.bytes.length > o.maxLen * 4) continue;
         const r = await this.exec(runner, it);
         if (r.cat === 'ok' && it.bytes.length <= 4096 && this.mut.examples.length < 300) this.mut.examples.push(it.bytes);

@@ -39,8 +39,20 @@ function asCommand(s) {
     if (c === ' ' || c === '\t') continue;
     if (start && at(s, i)) return true;
     start = false;
-    while (i + 1 < s.length && !/[\s;&|()`'"]/.test(s[i + 1])) i++;
+    while (i + 1 < s.length && !/[\s;&|()`'"\\]/.test(s[i + 1])) i++;
   }
+  return false;
+}
+
+function asCall(s) {
+  let last = null, before = null;
+  try {
+    for (const t of acorn.tokenizer(s, { ecmaVersion: 'latest', sourceType: 'module' })) {
+      if (t.type.label === '(' && last && last.type.label === 'name' && marked(String(last.value)) && !(before && /^(function|\.)$/.test(before.type.label))) return true;
+      before = last;
+      last = t;
+    }
+  } catch (e) {}
   return false;
 }
 
@@ -67,6 +79,8 @@ for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'fork']) {
     const list = Array.isArray(args) ? args : [];
     const o = Array.isArray(args) ? opts : args;
     const shell = o && o.shell;
+    const c = /(^|[\\/])(ba|da|z|k)?sh$/.test(text(file)) ? list.findIndex((x) => /^-\w*c$/.test(text(x))) : -1;
+    if (c >= 0 && asCommand(text(list[c + 1]))) { note('command', name, [file, ...list].join(' ')); throw blocked(); }
     if ((shell ? asCommand([text(file), ...list.map(text)].join(' ')) : marked(text(file)))) { note('command', name, [file, ...list].join(' ')); throw blocked(); }
     if (marked([text(file), ...list.map(text)].join(' '))) note('marked', name, [file, ...list].join(' '));
     return orig.call(this, file, args, opts);
@@ -103,6 +117,7 @@ for (const [obj, prefix] of [[fs, 'fs'], [fs.promises, 'fs.promises']]) {
     obj[name] = function (p, ...rest) {
       const s = text(p);
       if (s && marked(s) && outside(s)) { note('path', `${prefix}.${name}`, s); throw Object.assign(new Error(`ENOENT: ${s}`), { code: 'ENOENT' }); }
+      if (/^(write|append)File/.test(name) && /\.[cm]?[jt]sx?$/.test(s) && asCall(text(rest[0]))) { note('code', `${prefix}.${name}`, s); throw blocked(); }
       if (WRITES.test(name) && s && outside(s)) { note('write', `${prefix}.${name}`, s); throw blocked(); }
       return orig.call(this, p, ...rest);
     };

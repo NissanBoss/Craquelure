@@ -12,8 +12,11 @@ public
 confirms 184 published prototype pollution and ReDoS vulnerabilities to the 53
 of [Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js), the only
 other maintained coverage-guided fuzzer for Node, and 227 command injection,
-code injection and path traversal ones to 3. How that was measured, and where
-Jazzer still wins, is under Measured.
+code injection and path traversal ones to 3. On 36 published injections from
+2023 and 2024 that it had never been tried on, it finds 8, and
+[NodeMedic-FINE](https://github.com/NodeMedicAnalysis/NodeMedic-FINE), the
+research tool made for that class, finds 5. How all that was measured, and what
+the others find and this does not, is under Measured.
 
 It also works from the other end. Point it at your own project, and it fuzzes
 your dependencies through the calls your code makes to them, with the options
@@ -160,7 +163,10 @@ more carries all the ones learned for that object together, because bugs often
 need two options at once. This is the idea of NodeMedic-FINE. The calls in the
 package's tests and in the JS examples of its README, such as
 `render(tpl, data, { partials: {...} })`, are also read with the parser, and
-their literal arguments become seeds for that function, as Bullseye does.
+their literal arguments become seeds for that function, as Bullseye does. A
+constructor or a factory that throws on anything else is called the way the
+README calls it: `degit('user/repo')` gives the object whose methods are then
+fuzzed.
 
 **What a call needs to get past the first check.** A function that wants
 `{ connectString, directory, appID }` throws on everything else, so the line
@@ -182,6 +188,36 @@ same platform before it imports the package.
 **Servers it starts by itself.** Many packages are a server, not a function:
 they call `listen` when they load or in a `start()`. No port is opened, the
 server is kept, and the requests go straight to it.
+
+**Plugins that wait for a host.** A plugin exports `(app) => { ... }` and does
+nothing until something calls it with an application that has routes and
+events. `--auto` hands it one: an object that answers any property and any
+call, and keeps the functions it is given. If one takes a request
+(`app.get('/info/:name', (req, res) => ...)`), requests to that route become
+the input, with the query and body fields its code reads already in them. If
+one waits for a value (`app.bus.stream('time').onValue((when) => ...)`), the
+value is the input. The same is done with what a factory returns, so a plugin
+with a `start()` or a `configureServer(server)` is started too. The `repro.mjs`
+carries the stand-in host, in a few lines, and for a route it opens a real
+server. A finding made this way is worth what the host passes on: if only the
+developer can write that value, it is not a bug.
+
+**Code that writes code.** A generator turns a document into a `.js` or `.ts`
+file, and what runs is the file, later. Every script the package writes is
+parsed (with its types taken off when Node can do it), and it is a `code`
+finding if a call that came inside the input is a call in the file too. Text
+that stays in its quotes is not. Functions with an argument named `input`,
+`spec` or `schema` also start from a small OpenAPI document.
+
+**Files loaded when they are needed.** Many packages only read half their files
+the first time something asks for them. Those are instrumented like the rest,
+and their words go into the dictionary when they load.
+
+**A fresh start now and then.** Some packages remember: an option given in one
+call stays for all the later ones, and from then on they behave as if everyone
+had asked for it. Every 8 seconds, or 30 times what the package takes to load
+if that is longer, the worker starts again from nothing and goes on with the
+same corpus, so one odd call early on does not decide the rest of the run.
 
 **The laws it already keeps.** Many bugs break nothing: the function returns
 something plausible and no detector fires. But almost every package keeps laws
@@ -262,10 +298,10 @@ change nobody ran is not an audited change.
 
 | category    | what it is |
 |-------------|------------|
-| `exec`      | input text in the command position of a shell |
+| `exec`      | input text in the command position of a shell, also one started by name (`spawn('sh', ['-c', ...])`) |
 | `cmd`       | the same with the quoting of `cmd.exe`, which is not POSIX quoting |
 | `sql`       | input text outside the quotes of a query |
-| `code`      | input text that would be evaluated as code (`eval`, `Function` however it is reached, `vm`, `require`, `import()`) |
+| `code`      | input text that would be evaluated as code (`eval`, `Function` however it is reached, `vm`, `require`, `import()`), or a call of its own in a script the package writes |
 | `env`       | the result carries the value of an environment variable the input named |
 | `arg`       | the input becomes an option of the program being launched |
 | `path`      | a path that leaves the root |
@@ -533,6 +569,14 @@ one media parser, 17 of 22 findings came in through a low-level stream class
 that no program hands a file it was given, and the ones worth a closer look
 went from 12 to 1. A package with no README, or one that names none of the
 entry points, is left as it was.
+
+What a function is for is set apart the same way, with the reason written next
+to it: `run(code)` running the code it was given, a template engine running
+its template, or a launcher starting the program named in its argument. The
+input really does run, so it is shown, but it is only a bug if the caller lets
+a stranger write that argument, or if the package promises a sandbox and this
+gets out of it. With `--deps`, when your code fills that argument from outside,
+it stays with the ones to look at.
 
 **Mutations.** Bytes, special integers and floats, blocks, crossovers between
 inputs, varints and length fields, including one that changes the content and
@@ -818,8 +862,30 @@ crash and no template that does not compile. 17 files could not be read, 11 of
 them TypeScript whose compiler was not installed.
 
 SecBench.js is also the set this tool has been improved against, several
-versions in a row, so it plays at home there. It has not been measured yet on a
-set of cases it has never seen.
+versions in a row, so it plays at home there. For 0.8.0 it was taken out of it,
+to two sets of npm advisories for command and code injection whose packages are
+not in SecBench.js, against NodeMedic-FINE, which follows the data from the
+exported functions and then builds an exploit. Same rules as above: 60 seconds,
+one process, seed 1, no network, and a replay in a plain `node`. On top of that,
+every hit of either tool was read next to its advisory, because running what it
+is given is what a template engine does, and that is not the bug.
+
+- **2023 and 2024, never seen.** All 48 advisories that fit were listed and
+  installed by a script and left alone until this version was finished. 37 load
+  as a library, 36 without a repeat. Here 8, 5 with NodeMedic-FINE. Counting only
+  the function the advisory names, 5 and 4; the rest reach the same line through
+  another one. NodeMedic-FINE found one that is missed here, `is-http2`. One more
+  was reported here on the right line, but its reproducer could not find a
+  function kept under the name `.js`; that is fixed, and it is not counted.
+- **2025 and 2026.** 148 advisories, 98 load, 95 without repeats. This is the set
+  0.8.0 was improved on: 9 here, up from 8 with 0.7.0, and none with
+  NodeMedic-FINE, run while measuring 0.7.0.
+
+So on recent packages most published injections still get away, from this tool
+and from the other. NodeMedic-FINE stops early on many packages (no main file it
+can load, no dangerous call it knows, code it takes for a browser's), so in the
+first set it got past that point in 15 of the 37. The lists, the scripts and the
+verdict of each case are in [`bench/recent`](bench/recent).
 
 A harness written by hand for each package would help Jazzer; these numbers are
 what each tool does with no more than the package. The scripts are in
@@ -992,6 +1058,17 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   if there was a bug there, it gets away. And it does not know which arguments
   an attacker controls: an `arg` in an option meant for the developer is
   nothing. The reader decides that.
+- **The host a plugin gets is a stand-in.** It answers everything and refuses
+  nothing. A plugin that checks its host, waits for a value it computes from it,
+  or needs two events in the right order stays idle. Methods are only called
+  with the host if their code reads something from that argument, or if the
+  factory already has the host and the method ignores what it is given, so a
+  plugin that hands the host on untouched can be missed.
+- **Generated code is read, not run.** A call of the input's own in a written
+  `.js` or `.ts` file is found; a file in another language, or one the package
+  sends to a bundler without writing it, is not looked at. The OpenAPI document
+  the generators start from is small: what only appears with a rare part of the
+  format is left to mutation.
 - **Types are read, not checked.** The `.d.ts` files are parsed by a reader
   that knows functions, classes, interfaces, aliases, unions, intersections,
   arrays and records. Overloads keep the first signature, generics and

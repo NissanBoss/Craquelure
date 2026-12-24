@@ -1279,3 +1279,112 @@ test('--deps finds what the calls of a project reach, and nothing it never calls
   const { results } = JSON.parse(fs.readFileSync(path.join(out, 'report.sarif'), 'utf8')).runs[0];
   assert.ok(results.length && results.every((r) => r.locations[0].physicalLocation.artifactLocation.uri.endsWith('server.js')));
 });
+
+test('a plugin that waits for its host is given one, and what the host tells it or routes to it is the input', { timeout: 200000 }, () => {
+  const dir = pkg('plugged', `
+    const cp = require('child_process');
+    module.exports = function (app) {
+      app.get('/info/:name', (req, res) => { cp.exec('lookup ' + req.query.host, (e, out) => res.end(String(out))); });
+      return { id: 'plug', start(options) { app.bus.stream('time').take(1).onValue(function (when) { cp.exec('date -s ' + when); }); } };
+    };`);
+  const out = path.join(base, 'plugged-out');
+  fuzz(['--auto', dir, '--time', '12'], out);
+  assert.match(said, /default\(host\)>host\|told/);
+  assert.match(said, /default\(host\)>0 \/info\/:name\|http/);
+  assert.match(said, /exec @ index.js:5/);
+  assert.match(said, /show the bug/);
+});
+
+test('a careful plugin is silent', { timeout: 100000 }, () => {
+  const dir = pkg('careful', `
+    const cp = require('child_process');
+    module.exports = (app) => { app.get('/info', (req, res) => { cp.execFile('lookup', ['--', String(req.query.host)], (e, out) => res.end(String(out))); }); app.on('time', (when) => { cp.execFile('date', ['-s', String(when)]); }); };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'careful-out')).filter((c) => /exec|cmd|code/.test(c)), []);
+});
+
+test('code written to a file is read for calls the input put there, and quoted input is not one', { timeout: 200000 }, () => {
+  const dir = pkg('writer', `
+    const fs = require('fs');
+    exports.generate = (name) => { fs.writeFileSync('fz-out.js', 'export const v = "' + name + '";\\n'); };`);
+  finds(['--auto', dir], 'writer-out', ['code'], 60);
+  const safe = pkg('writer-safe', `
+    const fs = require('fs');
+    exports.generate = (name) => { fs.writeFileSync('fz-out.js', 'export const v = ' + JSON.stringify(name) + ';\\n'); };`);
+  assert.ok(!fuzz(['--auto', safe, '--time', '10'], path.join(base, 'writer-safe-out')).includes('code'), said);
+});
+
+test('a file the input names is there when the package looks for it', { timeout: 100000 }, () => {
+  const dir = pkg('looks', `
+    const fs = require('fs'), cp = require('child_process');
+    exports.convert = (file, done) => { fs.exists(file, (there) => { if (!there) return done(new Error('no file')); cp.exec('convert ' + file, done); }); };
+    exports.free = (name) => { let n = 0; while (fs.existsSync(name + n)) n++; return n; };`);
+  finds(['--auto', dir], 'looks-out', ['exec'], 60);
+});
+
+test('a package that starts a worker, exits late or was obfuscated still starts', { timeout: 200000 }, () => {
+  const parse = 'exports.parse = (s) => { if (s[0] === "[") { if (s[1] === "]") return []; throw new Error("no"); } return s.length; };';
+  for (const [name, src] of [
+    ['works', "const w = new (require('worker_threads').Worker)('setInterval(() => {}, 1000)', { eval: true }); w.on('message', () => {});"],
+    ['leaves', "exports.main = () => { setTimeout(() => process.exit(1), 5); };"],
+    ['falls', "process.on('uncaughtException', (e) => { for (const x of null) x(e); }); exports.later = () => { setTimeout(() => { throw new Error('late'); }, 5); };"],
+    ['sleeps', "exports.rest = () => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); };"],
+  ]) {
+    fuzz(['--auto', pkg(name, `${src}\n${parse}`), '--time', '4'], path.join(base, `${name}-out`));
+    assert.match(said, /parse\|str/, name);
+    assert.match(said, /execs/, name);
+  }
+});
+
+test('an object that only its README says how to make is made that way', { timeout: 100000 }, () => {
+  const dir = pkg('shown-how', `
+    const cp = require('child_process');
+    class Copy {
+      constructor(src) { const m = /^(\\w{3,})\\/(\\w{3,})#v(\\d)$/.exec(src); if (!m) throw new Error('could not parse ' + src); this.src = m; }
+      info() { return this.src[1]; }
+      clone(to) { cp.exec('git clone ' + this.src[2] + ' ' + to, () => {}); }
+    }
+    module.exports = (src, opts) => new Copy(src, opts);`);
+  let typed = true;
+  try { require('module').stripTypeScriptTypes('let a: any;'); } catch (e) { typed = false; }
+  fs.writeFileSync(path.join(dir, 'README.md'), `# shown-how\n\n\`\`\`ts\nimport copy from 'shown-how';\nconst c${typed ? ': any' : ''} = copy('some/repo#v1', { cache: true });\nc.clone('there');\n\`\`\`\n`);
+  finds(['--auto', dir], 'shown-how-out', ['exec'], 40);
+  assert.match(said, /default\("some\/repo#v1",\{"cache":true\}\)\|seq/);
+});
+
+test('a shell started by name with -c runs what it is given', { timeout: 100000 }, () => {
+  const dir = pkg('shelled', `
+    const cp = require('child_process');
+    exports.convert = (name) => { cp.spawn('sh', ['-c', 'date -s "' + name + '"']); };`);
+  finds(['--auto', dir], 'shelled-out', ['exec'], 40);
+  const safe = pkg('shelled-safe', `
+    const cp = require('child_process');
+    exports.convert = (name) => { cp.spawn('sh', ['-c', 'date -s "$1"', 'sh', name]); };`);
+  assert.ok(!fuzz(['--auto', safe, '--time', '8'], path.join(base, 'shelled-safe-out')).some((c) => /^(exec|cmd)$/.test(c)), said);
+});
+
+test('the words of a file loaded only when it is needed reach the dictionary', { timeout: 100000 }, () => {
+  const dir = pkg('lazy', `
+    const cp = require('child_process');
+    exports.convert = (type, file) => { const kinds = require('./kinds'); if (type.length < 3) return null; return kinds.has(type) ? cp.exec('convert ' + file) : null; };`);
+  fs.writeFileSync(path.join(dir, 'kinds.js'), "module.exports = new Set(['application/x-first.kind', 'text/x-second+kind']);\n");
+  finds(['--auto', dir], 'lazy-out', ['exec'], 40);
+});
+
+test('a package that remembers an option from an earlier call is started afresh now and then', { timeout: 100000 }, () => {
+  const dir = pkg('remembers', `
+    let quiet = false, calls = 0;
+    exports.read = (s) => {
+      if (s.length > 3) quiet = true;
+      if (!quiet && calls++ > 200 && s.length === 2) { let i = 0; while (s.length === 2) i++; }
+      return s.length;
+    };`);
+  fuzz(['--auto', dir, '--time', '20'], path.join(base, 'remembers-out'));
+  assert.match(said, /execs/);
+  assert.doesNotMatch(said, /did not finish loading|worker gone/);
+});
+
+test('the repro reaches a function kept under a name with a dot', { timeout: 100000 }, () => {
+  const dir = pkg('dotted', `exports.loaders = { '.js': (s) => eval('(' + s + ')') };`);
+  finds(['--auto', dir], 'dotted-out', ['code'], 30);
+  assert.match(said, /\d show the bug/);
+});
