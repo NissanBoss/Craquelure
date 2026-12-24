@@ -3,14 +3,28 @@
 A coverage-guided fuzzer for JavaScript libraries, built to audit them and hand
 the maintainer a ten-line reproducer.
 
-For fuzzing an npm package without writing a harness, it is the best option
-there is. On the public
+If you are going to audit an npm package by fuzzing it, this is the best choice
+there is. It finds by itself what to call, so there is no harness to write; it
+looks for the bugs that throw nothing; and what it hands you is a short script
+that shows the bug without the fuzzer. With no harness written by hand, on the
+public
 [SecBench.js](https://github.com/cristianstaicu/SecBench.js) benchmark it
 confirms 184 published prototype pollution and ReDoS vulnerabilities to the 53
 of [Jazzer.js](https://github.com/CodeIntelligenceTesting/jazzer.js), the only
 other maintained coverage-guided fuzzer for Node, and 227 command injection,
 code injection and path traversal ones to 3. How that was measured, and where
 Jazzer still wins, is under Measured.
+
+It also works from the other end. Point it at your own project, and it fuzzes
+your dependencies through the calls your code makes to them, with the options
+you pass, and says which line of yours reaches each bug:
+
+```
+npx craquelure --deps . -j 4
+```
+
+On 160 published vulnerabilities that this tool missed when given only the
+package, knowing the call finds 59; the same version without it finds 10.
 
 Craquelure is the web of fine cracks in the varnish of an old painting: from a
 few steps away the picture looks perfect, up close the cracks tell a restorer
@@ -45,16 +59,24 @@ injection with exploit synthesis,
 [Bullseye](https://www.ndss-symposium.org/wp-content/uploads/2026-s211-paper.pdf)
 on prototype pollution at the scale of the registry,
 [GHunter](https://www.usenix.org/conference/usenixsecurity24/presentation/cornelissen)
-on gadgets inside Node itself. Several of their ideas are here, credited below,
+on gadgets inside Node itself. For a project's dependencies,
+[npm audit](https://docs.npmjs.com/cli/commands/npm-audit) lists the published
+advisories, and tools such as [reachable](https://github.com/Meru143/reachable)
+or [SōjiTantei](https://arxiv.org/html/2109.08931) cut that list down to the
+ones the code can reach. They need the bug to be known already; `--deps` looks
+for the ones nobody has reported, through the same calls. Several of their ideas are here, credited below,
 in one tool you can point at a package folder with no harness.
 
 ## How it works
 
 ```
+npx craquelure --deps . -j 4
 npx craquelure --auto ./node_modules/some-package -j 4
 npx craquelure --scan ./node_modules/some-package
 npx craquelure targets/example.js --time 60
 ```
+
+`--deps` is for a project and `--auto` for one package.
 
 `--auto` needs no harness: it loads the package, tries what it exports, works
 out whether each function wants text, bytes, JSON, several arguments or an HTTP
@@ -63,6 +85,39 @@ whether there is anything there. `--scan` reads the code without running it and
 says whether what reaches a dangerous function comes from a parameter.
 `targets/example.js` is a toy decoder with seven planted bugs: it checks that
 everything works and serves as a template.
+
+**Your calls.** A package can export three hundred functions, and a project use
+two of them, with options that open branches no default call reaches. `--deps`
+reads the project's source (`.js`, `.mjs`, `.cjs`, `.ts`, and JSX and what
+Node cannot strip when the project has `typescript` installed) and follows each
+import to the calls made on it: through a destructuring, a `const`, a field set
+in a constructor, or an object built once and used later. Each call becomes a
+template. What the code fixes stays as it is written, options and constructor
+included, and what it does not know until it runs is a gap for the fuzzer:
+
+```
+const md = markdown({ html: true, linkify: true });
+app.post('/preview', (req, res) => res.send(md.render(`# ${req.body.title}`)));
+
+  md = markdown({ html: true, linkify: true })
+  md.render(`# ${given[0]}`)        given[0] is req.body.title
+```
+
+A gap inside a string is always text; one that takes any value also gets JSON.
+When a call hands over `req` itself, or gives back a middleware, as
+`bodyParser.json({ limit: '1mb' })` does, whole requests go through it. The
+dependencies of each dependency are watched too, so a slow regex two packages
+down shows up at the call of yours that reaches it. Each finding names the file
+and line of your code, what it fills in and whether that looks like it comes
+from outside, and the `repro.mjs` makes that same call. In `report.sarif` the
+alert sits on your line, not inside `node_modules`. The same call in several
+places is fuzzed once and lists them all.
+
+Each dependency with something to fill in gets `--time` seconds (60 by
+default) and `-j` is how many are fuzzed at once; the first lines say how long
+it will take. The report ends with what was not tried and why: packages not
+installed, calls that only pass fixed values, files that could not be read.
+For a single dependency, `--auto ./node_modules/some-package --used-by .`.
 
 **Coverage.** The target's code is instrumented as it loads: a counter per
 branch, with the operands of every comparison and the size of every allocation
@@ -585,8 +640,8 @@ steps:
       time: 120
 ```
 
-`package` is the folder to fuzz (`.` by default), `target` a harness file
-instead, `args` any other option, and `node-version` sets Node up first when the
+`package` is the folder to fuzz (`.` by default), `deps` a project whose
+dependencies to fuzz instead, `target` a harness file, `args` any other option, and `node-version` sets Node up first when the
 runner has one older than 22.
 
 **From a test runner.** The package exports `fuzz()`, which runs a session in a
@@ -729,6 +784,42 @@ Jazzer's path cases were run again isolated. Jazzer's command and code cases
 were not, and nothing in them depends on the network. And the watcher first
 blocked loopback too, which threw away every report that talks to its own
 server; it now lets loopback through, for both tools.
+
+What knowing the call is worth was measured on the cases still missed: the 160
+prototype pollution, ReDoS, command and code injection versions with no
+confirmed report in the runs above. For each one, a script turns the
+advisory's own test into a small client: the call stays as it is and the
+attack in it is replaced by a field of a request. Both runs are the same version
+of this tool, 30 seconds per case, one process, seed 1, isolated, judged by the
+same replays:
+
+| | cases | with the client's call | package only |
+|---|---|---|---|
+| Prototype pollution | 72 | 37 | 6 |
+| ReDoS | 33 | 9 | 1 |
+| Command injection | 31 | 8 | 1 |
+| Code injection | 24 | 5 | 2 |
+| Total | 160 | 59 | 10 |
+
+This does not go into the totals at the top, because it is a different question:
+the client says which function the bug is in and with what options, never what
+input triggers it. That is what a project that uses the package that way
+already knows. Three found with the package alone were missed with the call, and
+in 22 cases the client has nothing to fill in that the reader understands (the
+advisory's test writes the attack in a file, or calls a method of a string).
+Five more reports with the call did not replay and are not counted.
+The cases already found were not run again this way, nor the fixed versions,
+nor Jazzer. The clients are made from tests, so they are simpler than real
+projects.
+
+On real code, the reader went through 369 installed packages taken as if each
+were a project: 6,561 files, 1,258 different calls to their dependencies, no
+crash and no template that does not compile. 17 files could not be read, 11 of
+them TypeScript whose compiler was not installed.
+
+SecBench.js is also the set this tool has been improved against, several
+versions in a row, so it plays at home there. It has not been measured yet on a
+set of cases it has never seen.
 
 A harness written by hand for each package would help Jazzer; these numbers are
 what each tool does with no more than the package. The scripts are in
@@ -1003,8 +1094,21 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
 - **What gets outside input is decided by name.** An encoder not named like one
   counts as attack surface, and a function called `dumpFrom` that reads bytes is
   taken for an encoder.
-- **One package at a time.** Each session audits one package for minutes;
-  sweeping the whole registry, as Bullseye does, is not what it is for.
+- **A project is read, not run.** `--deps` follows names inside one file. A
+  dependency wrapped in a module of yours is fuzzed from the wrapper, not from
+  each place that calls it, so what the wrapper checks first is not known, and
+  neither is what your code checks before the call: a finding says what the
+  dependency does with the value, and whether a bad one can get there is for you
+  to look at. A framework that hands your handlers to its own router is fuzzed
+  only where you call it with data. Reassigned variables are gaps, objects your
+  code changes after building them are taken as first written, and callbacks are
+  replaced by an empty one. Calls with more than six gaps are listed, not tried,
+  and each dependency keeps the 24 calls that reach the most, the ones with
+  outside input first. Tests, build output and folders such as `docs` are
+  skipped.
+- **Minutes, not a registry.** Each session audits one package, or the
+  dependencies of one project; sweeping the whole registry, as Bullseye does, is
+  not what it is for.
 - **`uninit`, `proto`, `env` and `leftover`.** They only see what comes back in
   the result, not what goes to a log or a socket. `env` only knows the one
   variable it set, and only when the input names it; `leftover` only looks one

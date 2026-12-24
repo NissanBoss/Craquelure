@@ -8,6 +8,9 @@ inputs:
   package:
     description: Package folder to fuzz without a harness (--auto).
     default: .
+  deps:
+    description: A project folder; fuzz its dependencies through the calls it makes (--deps) instead of a package. time is then for each dependency.
+    default: ''
   target:
     description: A harness file to fuzz instead of the package.
     default: ''
@@ -45,6 +48,7 @@ runs:
       shell: bash
       env:
         CQ_PACKAGE: ${{ inputs.package }}
+        CQ_DEPS: ${{ inputs.deps }}
         CQ_TARGET: ${{ inputs.target }}
         CQ_TIME: ${{ inputs.time }}
         CQ_ARGS: ${{ inputs.args }}
@@ -52,7 +56,7 @@ runs:
         major=$(node -p 'process.versions.node.split(".")[0]')
         if [ "$major" -lt 22 ]; then echo "::error::Craquelure needs Node 22 or newer, the runner has $(node -v); set node-version"; exit 2; fi
         echo "out=fuzz-out/craquelure" >> "$GITHUB_OUTPUT"
-        if [ -n "$CQ_TARGET" ]; then what=("$CQ_TARGET"); else what=(--auto "$CQ_PACKAGE"); fi
+        if [ -n "$CQ_DEPS" ]; then what=(--deps "$CQ_DEPS"); elif [ -n "$CQ_TARGET" ]; then what=("$CQ_TARGET"); else what=(--auto "$CQ_PACKAGE"); fi
         node "$GITHUB_ACTION_PATH/fuzz.js" "${what[@]}" --ci --time "$CQ_TIME" -o fuzz-out/craquelure $CQ_ARGS
     - if: always() && inputs.sarif == 'true' && hashFiles('fuzz-out/craquelure/report.sarif') != ''
       uses: github/codeql-action/upload-sarif@v3

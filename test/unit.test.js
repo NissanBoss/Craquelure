@@ -639,3 +639,67 @@ test('broken JSON is told from good JSON without recursion, exactly as JSON.pars
   assert.strictEqual(mistake(`${nested}1${']'.repeat(20000)}`), -1);
   assert.ok(mistake(`${nested}"" ""`) > 0);
 });
+
+function project(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-uses-'));
+  for (const [name, src] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), src);
+  }
+  for (const name of ['alpha', 'beta']) {
+    fs.mkdirSync(path.join(dir, 'node_modules', name), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+    fs.writeFileSync(path.join(dir, 'node_modules', name, 'index.js'), 'module.exports = () => 1;');
+  }
+  return dir;
+}
+
+test('the calls of a project are read with what it passes, and what it fills in', () => {
+  const uses = require('../lib/uses');
+  const calls = (src, file = 'a.js') => {
+    const dir = project({ [file]: src });
+    try { return uses.read(dir).sites.filter((s) => s.holes.length).map((s) => [[...s.pre.map((p) => p.join(' = ')), s.src].join('; '), s.holes.map((h) => h.text)]); }
+    finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  };
+  const one = (src, want, holes, file) => assert.deepStrictEqual(calls(src, file), [[want, holes]], src);
+  one("const { parse: p } = require('alpha'); const O = { deep: true, n: -1 }; app.get('/', (req) => { const { q } = req.query; p(q, O); });", '$0.parse(given[0], { deep: true, n: - 1 })', ['req.query.q']);
+  one("import make from 'alpha'; const md = make({ html: true, hl: (x) => x }); export const f = (t) => md.render('# ' + t);", "md = dflt($0)({ html: true, hl: cb }); md.render(('# ' + given[0]))", ['t']);
+  one("import { X } from 'alpha'; class S { constructor() { this.x = new X('fixed'); } go(s) { return this.x.run(s, s.length).then((r) => r).catch(() => 0); } }", "x = new $0.X('fixed'); x.run(given[0], given[0].length)", ['s']);
+  one("const a = require('alpha'), b = require('beta'); function f(body) { a.use(b).merge({}, JSON.parse(body), a.parse(body)); }".replace(', a.parse(body)', ''), '$0.use($1).merge({}, given[0])', ['JSON.parse(body)']);
+  one("let a; a = require('alpha'); function parse(a) { return a(1, x); } function g(x) { a(x || {}, process.env.K, __dirname + '/v'); }", "$0(given[0], undefined, (process.cwd() + '/v'))", ['x']);
+  const typed = "import a from 'alpha'; export function f(v: string, n?: number): void { a(v as any, n!); }";
+  let strips = true;
+  try { require('node:module').stripTypeScriptTypes('let a: 1;'); } catch (e) { strips = false; }
+  if (strips) one(typed, 'dflt($0)(given[0], given[1])', ['v', 'n'], 'a.ts');
+  else {
+    const dir = project({ 'a.ts': typed });
+    try { assert.match(uses.read(dir).unread[0].why, /typescript installed/); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+  assert.deepStrictEqual(calls("const a = require('alpha'); a('fixed', { x: 1 }); require('./local')(x); JSON.parse(x);"), []);
+});
+
+test('a project is read honestly: what is missing, fixed or unreadable is said', () => {
+  const uses = require('../lib/uses');
+  const dir = project({
+    'src/a.js': "const a = require('alpha'); a(1);\nrequire('gone')(x);\nconst b = require('beta');\nb.one(x);\nb.one(x);",
+    'src/bad.js': 'const = 1;', 'test/t.js': "require('beta').two(x);", 'src/c.test.js': "require('beta').two(x);", 'dist/b.js': "require('beta').two(x);",
+  });
+  try {
+    const r = uses.read(dir);
+    assert.strictEqual(r.files, 1);
+    assert.deepStrictEqual(r.unread.map((u) => u.file), ['src/bad.js']);
+    assert.deepStrictEqual([...r.missing.keys()], ['gone']);
+    assert.deepStrictEqual([...r.fixed.keys()], ['alpha']);
+    assert.deepStrictEqual(r.sites.map((s) => [s.name, s.as, s.places.map((p) => p.line)]), [['beta', 'one(src/a.js:4)', [4, 5]]]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('what the project fills in goes where the call has it', async () => {
+  const uses = require('../lib/uses');
+  const site = { mods: [{ spec: 'm' }], pre: [['k', '$0.make(2)']], src: 'k(given[0], cb, [given[1]])', callee: 'k', waits: false, holes: [{ kind: 'text' }, { kind: 'any' }] };
+  const call = await uses.compile(site, [{ make: (n) => (a, f, b) => [n, a, typeof f, b] }]);
+  assert.deepStrictEqual(call(uses.given(site, 'args', Buffer.from('[{"x":1},{"y":2}]')), () => {}), [2, '{"x":1}', 'function', [{ y: 2 }]]);
+  assert.deepStrictEqual(uses.given(site, 'multi', Buffer.from('one')), ['one', 'one']);
+  assert.throws(() => uses.given(site, 'args', Buffer.from('3')), /not an argument list/);
+  assert.deepStrictEqual(uses.siteOf([{ as: 'f(a.js:1)' }, { as: 'f(a.js:1:9)' }], 'f(a.js:1:9)@win32|str'), { as: 'f(a.js:1:9)' });
+});

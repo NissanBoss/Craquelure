@@ -53,6 +53,17 @@ drives under WSL) and caps it at 1 GB and 200 processes:
 Craquelure's output folder another name, so two versions can be measured side by
 side.
 
+`CLIENT=1` gives Craquelure a small project that calls the package. `client.js`
+makes it from the advisory's test, with the attack replaced by a field of a
+request, and the run gets `--used-by client`. `LIST` is a file with the cases to
+run, one `class/entry` per line. The 160 cases of the main README, with the call
+and without it:
+
+    CLIENT=1 NAME=calls TAG=-calls LIST=missed.txt P=8 bash run.sh vuln 30
+    NAME=plain TAG=-plain LIST=missed.txt P=8 bash run.sh vuln 30
+
+With `NAME` set, the three confirm scripts only look at the cases that ran.
+
 `bash iconfirm.sh` replays the reports of both tools in plain `node` with
 `sinks.cjs` loaded, from an empty folder two levels down, under the same `WRAP`.
 `sinks.cjs` watches the sinks and counts the two marks, `fzcanary` and Jazzer's

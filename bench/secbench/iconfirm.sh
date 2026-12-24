@@ -18,6 +18,7 @@ for which in ${WHICHES:-vuln fixed}; do
   for cls in ${ICLASSES:-command-injection code-injection path-traversal}; do
     for d in $W/$which/$cls/*/; do
       d=${d%/}; e=$(basename $d); [ -f $d/ok ] || continue
+      [ -z "${NAME:-}" ] || [ -d $d/out-$NAME ] || continue
       pkg=$(cat $d/pkg); want=$(kind $cls)
       sink=$(node -e 'console.log(require(process.argv[1]).sink || "")' $SB_HOME/SecBench.js/$cls/$e/package.json)
       at=""; [ -n "$sink" ] && at="node_modules/$pkg/${sink%:*}:"

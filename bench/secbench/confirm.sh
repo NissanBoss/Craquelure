@@ -2,24 +2,25 @@ set -u
 export SB_HOME=${SB_HOME:-$HOME/secbench}
 S=$(cd "$(dirname "$0")" && pwd)
 W=$SB_HOME/work
-R=$SB_HOME/confirmed.tsv
+R=$SB_HOME/confirmed${TAG:-}.tsv
 : > $R
 keys() { grep -a -o 'PROTO-CHANGED .*' | cut -d' ' -f2- | tr ' ' '\n' | sort -u; }
 fresh() { comm -23 <(keys <<< "$1") <(printf '%s\n' "$2" | sort -u) | grep -c . ; }
 for which in vuln fixed; do
   for d in $W/$which/prototype-pollution/*/; do
     d=${d%/}; e=$(basename $d); [ -f $d/ok ] || continue
+    [ -z "${NAME:-}" ] || [ -d $d/out-$NAME ] || continue
     pkg=$(cat $d/pkg)
     printf 'import * as ns from "%s";\n' "$pkg" > $d/base.mjs
     base=$( (cd $d && timeout 20 node --require $S/watch.cjs base.mjs; cd $d && timeout 20 node --require $S/watch.cjs -e "require('$pkg')") 2>/dev/null | keys)
     ours=-
-    for r in $d/out-ours/findings/pollution-*/repro.mjs; do
+    for r in $d/out-${NAME:-ours}/findings/pollution-*/repro.mjs; do
       [ -f "$r" ] || continue
       out=$(cd $(dirname $r) && timeout 20 node --require $S/watch.cjs repro.mjs 2>/dev/null)
       [ "$(fresh "$out" "$base")" -gt 0 ] && { ours=YES; break; }
     done
     jz=-
-    if [ -f $d/jz.log ] && grep -qai "Prototype Pollution" $d/jz.log; then
+    if [ "${JZ:-1}" != 0 ] && [ -f $d/jz.log ] && grep -qai "Prototype Pollution" $d/jz.log; then
       jz=claimed
       for c in $d/crash-*; do
         [ -f "$c" ] || continue

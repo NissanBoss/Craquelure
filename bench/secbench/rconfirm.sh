@@ -15,6 +15,7 @@ best() { case "$1 $2" in *SINK*) echo SINK;; *SLOW*) echo SLOW;; *load*) echo lo
 for which in vuln fixed; do
   for d in $W/$which/redos/*/; do
     d=${d%/}; e=$(basename $d); [ -f $d/ok ] || continue
+    [ -z "${NAME:-}" ] || [ -d $d/out-$NAME ] || continue
     pkg=$(cat $d/pkg)
     sink=$(node -e "console.log(require('$SB_HOME/SecBench.js/redos/$e/package.json').sink||'')")
     sf=${sink%%:*}; rest=${sink#*:}; sl=${rest%%:*}

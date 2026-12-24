@@ -5,6 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
+const report = require('../lib/report');
 
 const FUZZ = path.join(__dirname, '..', 'fuzz.js');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-'));
@@ -1243,4 +1244,38 @@ test('a message with a line break cannot end the comment it sits in', { timeout:
     assert.ok(!/[\r\u2028\u2029]/.test(head), head);
     assert.deepStrictEqual(f.script, { shows: 'yes' }, f.id);
   }
+});
+
+test('--deps finds what the calls of a project reach, and nothing it never calls', { timeout: 200000 }, () => {
+  const dir = path.join(base, 'shop');
+  const dep = (name, src, more = {}) => {
+    const at = path.join(dir, 'node_modules', name);
+    fs.mkdirSync(at, { recursive: true });
+    fs.writeFileSync(path.join(at, 'package.json'), JSON.stringify({ name, version: '1.2.3', ...more }));
+    fs.writeFileSync(path.join(at, 'index.js'), src);
+  };
+  dep('deepset', "exports.set = (o, p, v) => { let at = o; const ks = p.split('.'); ks.forEach((k, i) => { if (i === ks.length - 1) at[k] = v; else at = at[k] = at[k] || {}; }); return o; };\nexports.list = (d) => require('child_process').execSync('ls ' + d);");
+  dep('tpl', "class Tpl { constructor(o) { this.o = o || {}; } render(t) { return this.o.logic ? new Function('return \x60' + t + '\x60')() : t; } }\nmodule.exports = (o) => new Tpl(o);");
+  dep('outer', "const inner = require('inner'); exports.ok = (s, o) => (o && o.strict ? inner(String(s)) : true);", { dependencies: { inner: '1' } });
+  dep('inner', 'module.exports = (s) => /^(\\s*x*\\s*)*$/.test(s);');
+  dep('gate', "exports.gate = (o) => (req, res, next) => { if (o.legacy && req.url.startsWith('/go/')) { res.statusCode = 302; res.setHeader('Location', req.url.slice(3)); return res.end(); } next(); };");
+  dep('calm', 'exports.up = (s) => String(s).toUpperCase();');
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"name":"shop","version":"1.0.0"}');
+  fs.writeFileSync(path.join(dir, 'server.js'), [
+    "const { set } = require('deepset');", "const tpl = require('tpl')({ logic: true });", "const outer = require('outer'), calm = require('calm');",
+    "app.use(require('gate').gate({ legacy: true }));",
+    "app.post('/', (req, res) => { const { key, value } = req.body; set({}, key, value); res.send(tpl.render(\x60<b>${req.query.t}</b>\x60)); });",
+    "app.get('/', (req, res) => res.send(calm.up(req.query.q) + outer.ok(req.query.q, { strict: true })));",
+  ].join('\n'));
+  const out = path.join(base, 'shop-out');
+  let failed = 0;
+  try { fuzz(['--deps', dir, '--time', '20', '--ci'], out); } catch (e) { failed = e.status; }
+  assert.strictEqual(failed, 1, said);
+  const got = fs.readdirSync(out, { withFileTypes: true }).filter((d) => d.isDirectory()).flatMap((d) => report.load(path.join(out, d.name)).filter(report.strong).map((f) => [d.name, f.category, f.called.by[0].line, f.script.shows]));
+  for (const want of [['deepset', 'pollution', 5, 'yes'], ['tpl', 'code', 5, 'yes'], ['gate', 'redirect', 4, 'not checked']]) assert.ok(got.some((g) => String(g) === String(want)), JSON.stringify([want, got]) + said);
+  assert.ok(got.some(([d, cat, line]) => d === 'outer' && /hang|complexity/.test(cat) && line === 6), JSON.stringify(got));
+  assert.ok(!got.some(([d, cat]) => d === 'calm' || cat === 'exec'), JSON.stringify(got));
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /your code: server\.js:5 .set\(\{\}, key, value\)/);
+  const { results } = JSON.parse(fs.readFileSync(path.join(out, 'report.sarif'), 'utf8')).runs[0];
+  assert.ok(results.length && results.every((r) => r.locations[0].physicalLocation.artifactLocation.uri.endsWith('server.js')));
 });

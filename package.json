@@ -1,7 +1,7 @@
 {
   "name": "craquelure",
-  "version": "0.6.0",
-  "description": "Coverage-guided fuzzer for JavaScript libraries that finds logic and security bugs without a harness, and hands the maintainer a ten-line reproducer.",
+  "version": "0.7.0",
+  "description": "Coverage-guided fuzzer for JavaScript libraries that finds logic and security bugs without a harness, and hands the maintainer a ten-line reproducer. Also fuzzes your dependencies through the calls your code makes.",
   "license": "MIT",
   "author": "NissanBoss",
   "repository": {
@@ -36,6 +36,7 @@
     "coverage",
     "prototype-pollution",
     "redos",
+    "dependencies",
     "differential-testing",
     "nodejs"
   ],

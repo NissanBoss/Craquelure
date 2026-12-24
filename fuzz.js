@@ -81,6 +81,7 @@ if (!process.env.FUZZ_NO_RELAUNCH) {
 
 const USAGE = `usage: craquelure <target.js> [options]
        craquelure --auto <package dir or file> [options]
+       craquelure --deps <project dir> [options]
        craquelure --scan <dir>
        craquelure --report <fuzz-out/target dir>
 
@@ -98,6 +99,8 @@ const USAGE = `usage: craquelure <target.js> [options]
   --dict FILE         AFL-style dictionary (repeatable)
   --against PKG       with --auto: every input is read by this package too, and
                       where they disagree is a finding; give it more than once
+  --used-by PROJECT   with --auto: make only the calls this project makes, with
+                      the options it passes, and fuzz what it fills in
   --changed OLD       aim at the code that differs from this older version, and
                       compare the answers of both where it runs
   --no-stubs          with --auto: stop if a dependency is missing
@@ -145,7 +148,7 @@ function parseArgs(argv) {
     jobs: 1, out: null, timeout: 1000, slow: 250, mem: 512, memWarn: 64, maxLen: 4096,
     time: 0, runs: 0, corpus: [], dict: [], cov: true, perf: false, seed: null,
     until: [], ignore: [], minThrows: false, verbose: false, repro: null, minimize: null, cmin: false, mode: null,
-    instrument: true, stubs: true, against: null, changed: null, deepLen: 65536, internal: false, auto: null, scan: null, report: null, early: [],
+    instrument: true, stubs: true, against: null, usedBy: null, used: null, deps: null, changed: null, deepLen: 65536, internal: false, auto: null, scan: null, report: null, early: [],
   };
   const num = (flag, v) => { const n = Number(v); if (!Number.isFinite(n) || n < 0) die(`${flag} wants a number, got ${v}`); return n; };
   for (let i = 0; i < argv.length; i++) {
@@ -167,6 +170,8 @@ function parseArgs(argv) {
       case '--dict': o.dict.push(val()); break;
       case '--no-cov': o.cov = false; break;
       case '--against': o.against = (o.against || []).concat(packages.real(path.resolve(val()))); break;
+      case '--used-by': o.usedBy = packages.real(path.resolve(val())); break;
+      case '--deps': o.deps = packages.real(path.resolve(val())); break;
       case '--changed': o.changed = packages.real(path.resolve(val())); break;
       case '--no-stubs': o.stubs = false; break;
       case '--no-inst': o.instrument = false; break;
@@ -192,7 +197,7 @@ function parseArgs(argv) {
         o.target = a;
     }
   }
-  if (o.scan || o.report) return o;
+  if (o.scan || o.report || o.deps) return o;
   o.soft = Math.min(o.timeout, Math.max(150, o.slow + 50));
   if (!o.target && !o.auto) die(USAGE);
   if (o.auto) {
@@ -672,8 +677,13 @@ class Session {
     return body.split(`'${hex(f.min)}'`).join(`'${hex(f.pump.head)}' + '${hex(f.pump.unit)}'.repeat(${f.pump.n}) + '${hex(f.pump.tail)}'`);
   }
 
+  called(mode) {
+    const s = require('./lib/uses').siteOf(this.o.used, mode);
+    return s ? { by: s.places, given: s.holes.map((h) => h.text), outside: s.holes.some((h) => h.outside) || mode.endsWith('|http') } : undefined;
+  }
+
   undocumented(mode) {
-    if (!this.o.auto || !mode) return null;
+    if (!this.o.auto || this.o.used || !mode) return null;
     if (this.readme === undefined) {
       this.readme = null;
       try {
@@ -695,6 +705,7 @@ class Session {
     fs.writeFileSync(path.join(dir, 'min.bin'), f.min);
     const info = {
       category: f.cat, signature: f.sig, reproduces: f.repro, mode: f.mode, undocumented: this.undocumented(f.mode) || undefined,
+      called: this.called(f.mode),
       length: f.input.length, minLength: f.min.length, ms: f.ms !== undefined ? Math.round(f.ms) : undefined,
       message: this.tidy(f.msg), stack: report.frames(this.tidy(f.stack)) || undefined, source: report.original(f.stack) || undefined, cause: f.why && f.why.length ? f.why : undefined, hex: hex(f.min),
       pump: f.pump ? { head: hex(f.pump.head), unit: hex(f.pump.unit), n: f.pump.n, tail: hex(f.pump.tail) } : undefined,
@@ -716,7 +727,7 @@ class Session {
     for (const a of f.also || []) {
       const at = require('./lib/auto').locate(a.at === undefined ? this.o.auto : this.o.against[a.at]);
       const as = a.then ? 'then' : a.at === undefined ? a.mode.split('|')[0] : at.name;
-      try { fs.writeFileSync(path.join(dir, `repro-${as.replace(/[^\w.-]+/g, '_')}.mjs`), this.tidy(reproScript(f, require('./lib/auto').reproFor(at, a.mode, a.then || hex(f.min))), true, dir)); }
+      try { fs.writeFileSync(path.join(dir, `repro-${as.replace(/[^\w.-]+/g, '_')}.mjs`), this.tidy(reproScript(f, require('./lib/auto').reproFor(at, a.mode, a.then || hex(f.min), this.o.used)), true, dir)); }
       catch (e) { this.say(`no repro for ${at.name} in ${id}: ${e && e.message}`); }
     }
     const old = this.findings.get(f.key);
@@ -730,7 +741,7 @@ class Session {
   }
 
   async scripts() {
-    const done = await require('./lib/check').scripts([...this.made], require('./lib/auto').locate(this.o.auto), this.o.timeout);
+    const done = await require('./lib/check').scripts([...this.made], { ...require('./lib/auto').locate(this.o.auto), used: this.o.used }, this.o.timeout);
     const count = (...k) => done.filter((d) => k.includes(d.shows)).length;
     for (const d of done) if (d.shows === 'no' || d.shows === 'cannot run') this.say(`repro.mjs of ${d.id} ${d.shows === 'no' ? 'does not show it' : 'cannot run'}: ${d.why}`);
     const parts = [`${count('yes')} show the bug`, `${count('runs')} run to the end (read what they print)`, `${count('stops')} stop with an error`, `${count('no', 'cannot run')} do not show it`, `${count('not checked')} not checked`];
@@ -1113,7 +1124,7 @@ class Session {
     }
     if (out.length > 1) {
       const cp = require('child_process');
-      const base = this.o.auto ? ['--auto', this.o.auto] : [this.o.target];
+      const base = this.o.auto ? ['--auto', this.o.auto, ...(this.o.usedBy ? ['--used-by', this.o.usedBy] : [])] : [this.o.target];
       const dies = (f) => {
         const r = cp.spawnSync(process.execPath, [...process.execArgv, __filename, ...base, '--repro', `hex:${hex(f.input)}`, '--mode', f.mode],
           { env: { ...process.env, FUZZ_NO_RELAUNCH: '1' }, encoding: 'utf8', stdio: 'pipe', timeout: 120000 });
@@ -1207,6 +1218,11 @@ class Session {
     this.say(this.statusLine());
     this.writeStatus();
     if (this.changes) { this.writeChanges(); console.log(this.describeChanges(true).join('\n')); }
+    if (o.used) {
+      const ran = (s) => this.modes.some((m) => require('./lib/uses').siteOf([s], m));
+      const say = (s) => ({ as: s.as, by: s.places[0] });
+      fs.writeFileSync(path.join(o.out, 'calls.json'), JSON.stringify({ ran: o.used.filter(ran).map(say), idle: o.used.filter((s) => s.holes.length && !s.many && !ran(s)).map(say) }, null, 2) + '\n');
+    }
     if (o.auto) await this.chains(this.runners[0]);
     await this.closeRunners();
     if (this.made && this.made.size) await this.scripts();
@@ -1376,6 +1392,7 @@ class Session {
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
+  if (o.deps) { leave(await require('./lib/deps').main(o)); return; }
   if (o.scan) { require('./lib/scan').main(o.scan); return; }
   if (o.report) { console.log(report.write(path.resolve(o.report))); process.exit(0); }
   if (!instrument.available() && o.instrument) console.log('acorn is not reachable in this Node, falling back to V8 coverage');
@@ -1384,12 +1401,18 @@ async function main() {
   if (o.against && !o.auto) die('--against works with --auto');
   if (o.against && o.changed) die('--against and --changed both bring a second package; use one at a time');
   for (const a of o.against || []) if (!fs.existsSync(a)) die(`--against: ${a} does not exist`);
+  if (o.usedBy && (!o.auto || o.against || o.changed)) die('--used-by works with --auto, and without --against or --changed');
+  if (o.usedBy) {
+    const { name } = packages.locate(o.auto);
+    o.used = require('./lib/uses').read(o.usedBy).sites.filter((s) => s.dir === o.auto);
+    if (!o.used.length) die(`${o.usedBy} makes no call to ${name} with anything to fill in`);
+  }
   if (o.changed && !fs.existsSync(o.changed)) die(`--changed: ${o.changed} does not exist`);
   let target;
   if (o.auto) {
     const auto = require('./lib/auto');
     const found = auto.locate(o.auto);
-    target = { ...auto.filterOf(o.auto), run() {}, repro: (h, mode) => auto.reproFor(found, mode, h) };
+    target = { ...auto.filterOf(o.auto, o.used), run() {}, repro: (h, mode) => auto.reproFor(found, mode, h, o.used) };
   } else {
     packages.openDirs();
     try { target = await packages.harness(o.target); } catch (e) { die(unloadable(e) || `cannot load target ${o.target}:\n${e && e.stack}`); }
