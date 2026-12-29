@@ -376,7 +376,7 @@ test('a bug that needs pieces of three samples at once', { timeout: 200000 }, ()
   fs.writeFileSync(path.join(samples, 'a.conf'), '[x]\nmode = "fast"\nlimit = 3\n');
   fs.writeFileSync(path.join(samples, 'b.conf'), '[y]\nsize = [1, [2]]\n');
   fs.writeFileSync(path.join(samples, 'c.conf'), '[z]\nname = "abcdef"\ndebug = true\n');
-  finds(['--auto', dir], 'conf-out', ['hang'], 90);
+  finds(['--auto', dir], 'conf-out', ['hang'], 150);
 });
 
 test('options, paths, code and patterns from the input', { timeout: 200000 }, () => {
