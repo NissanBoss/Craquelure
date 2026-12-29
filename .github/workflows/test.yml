@@ -31,3 +31,24 @@ jobs:
         run: node --test --test-concurrency=1 test/run.test.js
         env:
           FUZZ_TESTS: timed
+
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: a package with a bug
+        run: |
+          mkdir -p fuzz-out/buggy
+          echo '{ "name": "buggy", "version": "1.0.0", "main": "index.js" }' > fuzz-out/buggy/package.json
+          echo 'const deep = (n) => n > 0 ? deep(n + 1) : 0; exports.decode = (s) => String(s).startsWith("(") ? deep(1) : 0;' > fuzz-out/buggy/index.js
+      - id: fuzz
+        continue-on-error: true
+        uses: ./
+        with:
+          package: fuzz-out/buggy
+          node-version: 24
+          time: 20
+          sarif: false
+      - name: it fails the build and leaves the report
+        run: test "${{ steps.fuzz.outcome }}" = failure && grep -q 'Uncontrolled recursion' fuzz-out/craquelure/report.md

@@ -555,10 +555,12 @@ findings/<category>-<hash>/
   input.bin    original input
   info.json    signature, message, stack, place in the original source, mode, whether it reproduces, seed, where it is decided
   repro.mjs    standalone script for the maintainer
+  test.mjs     a node:test that fails until the bug is fixed, when it shows from outside
 findings.log   one line per unique finding
 throws.log     one line per distinct exception
 changed.json   with --changed: each changed place and whether it ran
-corpus/<mode>/ the corpus; the next run resumes from it
+gaps.json      what was not tried and why; the report ends with it
+corpus/<mode>/ the corpus and the input of each finding; the next run starts with them
 status.txt     status, count per category and which mutation operators work
 ```
 
@@ -568,6 +570,25 @@ Each new `repro.mjs` is run in a process of its own, and the report says whether
 it shows the bug. One that starts a server is checked too: that process can
 listen on `127.0.0.1` and connect to the ports it opened itself, and to nothing
 else.
+
+**A test for each finding.** When the script shows the bug and the bug can be
+seen from outside (a hang, an overflowed stack, an exhausted heap, an error
+nobody caught, a written prototype, a secret in the result), the folder also has
+a `test.mjs`. It fails while the package does that and passes once it is fixed,
+needs nothing from here, and a package that does not load fails it instead of
+passing for a fixed one. Copy it into the tests of a project that uses the
+package, or into the package's own, changing the import where it says.
+Injections and paths have none: seeing them takes the blocks this tool puts in
+front of `child_process` and `fs`, and a test without them would launch the
+command.
+
+**What was not tried.** `--time` covers loading the package, choosing what to
+call and fuzzing; the check of the scripts comes after and takes fifteen seconds
+at most for each batch of four. The last lines say where the time went. A
+package so slow to load that most of it went there is said to be hardly tried,
+with the `--time` that would have been enough, and that goes at the end of
+`report.md` with the entries that did not open and the files nothing loaded:
+"no findings" after a hundred inputs is not a clean bill.
 
 **Already reported** findings go in `reported.txt`, in the folder you run it from, one line
 per bug with the package, the category and a piece of the signature or stack:
@@ -697,10 +718,15 @@ writes to `corpus-min/` the smallest corpus with the same coverage. It never
 touches the original.
 
 **In CI.** `--ci` fuzzes for `--time` seconds (60 if not given) and exits with
-1 when there is a finding that is not in `reported.txt`. The corpus lives in the
-output folder, so caching it makes each run start where the last one stopped.
+1 when there is a finding that is not in `reported.txt`. With `--auto` and
+`--changed OLD` too, each finding is repeated on the older version, and one that
+does the same there is marked and does not fail the build. The corpus lives in
+the output folder, with the input of each finding, so caching it makes each run
+start where the last one stopped and try first what broke before.
 The action does all of that, and sends `report.sarif` to code scanning with each
-finding on its line:
+finding on its line. In a pull request it takes the commit the change goes into
+as the older version, so what fails the build is what the change brings, not
+what was already there:
 
 ```yaml
 permissions:
@@ -716,7 +742,10 @@ steps:
 
 `package` is the folder to fuzz (`.` by default), `deps` a project whose
 dependencies to fuzz instead, `target` a harness file, `args` any other option, and `node-version` sets Node up first when the
-runner has one older than 22.
+runner has one older than 22. `base` is the older version for pull requests:
+give it a folder when the package has to be built before it loads, since the
+commit alone does not have the build, or `none` to count every finding. With
+`deps` or `target` every finding counts.
 
 **From a test runner.** The package exports `fuzz()`, which runs a session in a
 child process and rejects with the new findings, so a fuzz run is one more test
@@ -1141,6 +1170,11 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   distinct input is not a `leak`; if the session runs long enough, it ends as an
   `oom`. Libraries that launch processes or open connections are not checked:
   what waits for something that does not exist waits forever.
+- **Not new is the same input doing the same kind of thing.** A finding is taken
+  for old when the older version ends in the same category with that input, not
+  when it is the same line. A change that makes an old bug easier to reach does
+  not show as new, and if the older version does not load, everything counts as
+  new and the run says so.
 - **Changes are compared by line.** A build that renames every variable, or is
   minified, changes from top to bottom, and aiming at everything is aiming at
   nothing; then give it the sources. Callers are found by name, so a function

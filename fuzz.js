@@ -16,6 +16,7 @@ const guided = require('./lib/guided');
 const regexgen = require('./lib/regexgen');
 const { PAYLOADS } = require('./lib/payloads');
 const report = require('./lib/report');
+const changed = require('./lib/changed');
 
 if (!process.env.FUZZ_NO_RELAUNCH) {
   const cp = require('child_process');
@@ -92,7 +93,7 @@ const USAGE = `usage: craquelure <target.js> [options]
   --mem MB            worker heap limit, above it is an OOM (default 512)
   --mem-warn MB       report one input allocating more than this (default 64)
   --max-len N         largest input to try (default 4096)
-  --time S            stop after S seconds
+  --time S            stop after S seconds, loading the package included
   --runs N            stop after N executions
   --until CAT,CAT     stop once there is a finding of each of these
   --corpus DIR        extra seeds, one subdir per mode; with --auto, loose files go to every mode that takes bytes (repeatable)
@@ -102,7 +103,8 @@ const USAGE = `usage: craquelure <target.js> [options]
   --used-by PROJECT   with --auto: make only the calls this project makes, with
                       the options it passes, and fuzz what it fills in
   --changed OLD       aim at the code that differs from this older version, and
-                      compare the answers of both where it runs
+                      compare the answers of both where it runs; with --auto, a
+                      finding the older version shows too is not new
   --no-stubs          with --auto: stop if a dependency is missing
   --reveal            with --scan: print the keys it finds whole, not masked
   --no-cov            blind mode, no coverage feedback
@@ -736,6 +738,7 @@ class Session {
       try { fs.writeFileSync(path.join(dir, `repro-${as.replace(/[^\w.-]+/g, '_')}.mjs`), this.tidy(reproScript(f, require('./lib/auto').reproFor(at, a.mode, a.then || hex(f.min), this.o.used)), true, dir)); }
       catch (e) { this.say(`no repro for ${at.name} in ${id}: ${e && e.message}`); }
     }
+    if (f.repro !== 'fatal' && f.min.length <= this.o.maxLen) this.corpus.note(f.min, f.mode);
     const old = this.findings.get(f.key);
     this.findings.set(f.key, { id, cat: f.cat, sig: f.sig, mode: f.mode, hits: old ? old.hits : 1, repro: f.repro, tries: old ? old.tries : 0 });
     fs.appendFileSync(path.join(this.o.out, 'findings.log'),
@@ -744,6 +747,32 @@ class Session {
     const rel = path.relative(process.cwd(), dir);
     const shown = rel.startsWith('..') ? dir : rel;
     this.say(`[${f.cat}] ${f.sig}${note}${info.source ? `\n        in ${info.source}` : ''}\n        ${f.min.length} bytes -> ${shown}${f.msg ? '\n        ' + String(f.msg).split('\n')[0].slice(0, 160) : ''}${f.why && f.why.length ? `\n        only when ${f.why[0].where}: ${f.why[0].code.slice(0, 80)}` : ''}`);
+  }
+
+  async inOld() {
+    const o = this.o, { name } = packages.locate(o.auto);
+    const list = [...this.findings.values()].filter((f) => f.cat !== 'changed' && f.repro !== 'fatal').map((f) => ({ ...report.load(o.out, f.id)[0], dir: path.join(o.out, 'findings', f.id) })).filter((f) => f.hex !== undefined && !f.reported);
+    if (!list.length) return;
+    const at = packages.real(changed.oldRoot(o.changed, name) || o.changed);
+    const runner = new Runner({ ...o, auto: at, target: at, changed: null, autoModes: [...new Set(list.map((f) => f.mode))], journal: null }, this.hub, makeFilter(require('./lib/auto').filterOf(at), __dirname));
+    try {
+      const { version } = packages.locate(at).pkg;
+      await runner.ensure();
+      let same = 0;
+      for (const f of list) {
+        if (!runner.info.modes.includes(f.mode)) continue;
+        const inputs = ['min.bin', 'input.bin'].map((x) => new Uint8Array(fs.readFileSync(path.join(f.dir, x))));
+        if (!await this.still(runner, f, inputs)) continue;
+        const { id, dir, ...info } = f;
+        fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify({ ...info, before: `${name}@${version || '?'}` }, null, 2) + '\n');
+        same++;
+      }
+      this.fresh = (this.fresh || 0) - same;
+      this.say(`${same} of ${list.length} finding${list.length === 1 ? '' : 's'} already in ${name}@${version || '?'}`);
+    } catch (e) {
+      this.gaps.push(['old', `the older version did not run, so every finding counts as new: ${String(e && e.message).trim().split('\n').slice(0, 2).join(' ').slice(0, 200)}`]);
+      this.say(this.gaps.at(-1)[1]);
+    } finally { await runner.close(); }
   }
 
   async scripts() {
@@ -1166,6 +1195,16 @@ class Session {
     return out;
   }
 
+  untried(info) {
+    return [
+      this.aside && ['aside', `${this.aside.join(', ')}: took the whole process down, so the rest go on without it`],
+      this.stubs.length && ['missing', `${this.stubs.join(', ')}: stood in for; only injection and pollution count in what uses them`],
+      info.unprobed && ['short', `${info.unprobed} ways of calling it were not tried: the package is slow and the time for choosing ran out`],
+      info.shut && info.shut.length && ['closed', `not opened: ${few(info.shut, 6)}`],
+      info.unread && info.unread.length && ['unread', `${info.unread.length} file${info.unread.length > 1 ? 's' : ''} of the package that nothing opened, so nothing in them was tried: ${few(info.unread, 4)}`],
+    ].filter(Boolean);
+  }
+
   async fuzz() {
     const o = this.o;
     fs.mkdirSync(path.join(o.out, 'findings'), { recursive: true });
@@ -1181,6 +1220,8 @@ class Session {
     const user = [...dict.BUILTIN, ...(this.target.dict || [])].map(dict.toBytes);
     for (const f of o.dict) user.push(...dict.parseDict(fs.readFileSync(f, 'utf8')));
     const info = this.runners[0].info;
+    this.gaps = this.untried(info);
+    const ready = Date.now();
     const auto = dict.fromSource(info.files, 1500);
     for (const t of info.tokens) auto.push(dict.toBytes(t));
     for (const [src] of info.regexes.slice(0, 400)) for (const t of regexgen.generate(src, this.rng, 2)) auto.push(dict.toBytes(t));
@@ -1205,19 +1246,15 @@ class Session {
     const initial = [...resumed, ...extra, ...seeds].filter((x) => !this.aside || !this.aside.includes(x.mode));
     console.log(`target  ${o.target}\nout     ${o.out}\nseed    ${o.seed}   jobs ${o.jobs}   coverage ${!o.cov ? 'off' : info.instrumented ? `${info.edges} edges in ${info.files.length} files` : 'V8'}${o.perf ? ' +perf' : ''}${info.skipped.length ? `, ${info.skipped.length} files not instrumented` : ''}\n` +
       (o.auto ? `modes   ${this.modes.join(', ')}\n` : '') +
-      (this.aside ? `aside   ${this.aside.join(', ')}: took the whole process down, so the rest go on without it\n` : '') +
       (info.kept && info.kept.length ? `keeps   ${info.kept.join(', ')}\n` : '') +
-      (this.stubs.length ? `missing ${this.stubs.join(', ')}: stood in for; only injection and pollution count in what uses them\n` : '') +
-      (info.unprobed ? `short   ${info.unprobed} ways of calling it were not tried: the package is slow and the time for choosing ran out\n` : '') +
-      (info.shut && info.shut.length ? `closed  not opened: ${few(info.shut, 6)}\n` : '') +
-      (info.unread && info.unread.length ? `unread  ${info.unread.length} file${info.unread.length > 1 ? 's' : ''} of the package that nothing opened, so nothing in them was tried: ${few(info.unread, 4)}\n` : '') +
+      this.gaps.map(([label, text]) => `${label.padEnd(8)}${text}\n`).join('') +
       `inputs  ${seeds.length} seeds, ${resumed.length} resumed, ${extra.length} extra   dict ${user.length} given + ${auto.length} from source`);
     if (this.changes) console.log(this.describeChanges(false).join('\n'));
 
     const turns = new Map();
     const turn = (x) => { const n = turns.get(x.mode) || 0; turns.set(x.mode, n + 1); return n >> 2; };
     const firsts = initial.map((x, at) => ({ x, at, turn: turn(x) })).sort((a, b) => a.turn - b.turn || a.at - b.at).map((y) => y.x);
-    const enough = Date.now() + (o.time ? Math.max(10000, o.time * 400) : Infinity);
+    const enough = o.time ? Math.min(ready + Math.max(10000, o.time * 400), Math.max(ready + 5000, this.start + o.time * 1000)) : Infinity;
     let qi = 0;
     await Promise.all(this.runners.map(async (runner) => {
       while (qi < firsts.length && !this.stop && Date.now() < enough) {
@@ -1250,6 +1287,7 @@ class Session {
     clearInterval(tick);
     if (slowTick) clearInterval(slowTick);
     this.say(this.statusLine());
+    const over = Date.now();
     this.writeStatus();
     if (this.changes) { this.writeChanges(); console.log(this.describeChanges(true).join('\n')); }
     if (o.used) {
@@ -1258,8 +1296,17 @@ class Session {
       fs.writeFileSync(path.join(o.out, 'calls.json'), JSON.stringify({ ran: o.used.filter(ran).map(say), idle: o.used.filter((s) => s.holes.length && !s.many && !ran(s)).map(say) }, null, 2) + '\n');
     }
     if (o.auto) await this.chains(this.runners[0]);
+    if (o.auto && o.changed) await this.inOld();
     await this.closeRunners();
     if (this.made && this.made.size) await this.scripts();
+    const loading = Math.round((ready - this.start) / 1000), left = Math.round((over - ready) / 1000);
+    console.log(`time    ${loading} s loading and choosing, ${left} s fuzzing, ${Math.round((Date.now() - over) / 1000)} s checking`);
+    if (o.time && loading > o.time / 2) {
+      const short = ['short', `loading took ${loading} of the ${o.time} s, so only ${fmt(this.execs)} inputs ran; --time ${Math.ceil((loading + o.time) / 30) * 30} gives it what it asked for`];
+      this.gaps.push(short);
+      console.log(short[0].padEnd(8) + short[1]);
+    }
+    fs.writeFileSync(path.join(o.out, 'gaps.json'), JSON.stringify(this.gaps.map(([, text]) => report.unplaced(this.tidy(text))), null, 2) + '\n');
     const n = this.findings.size;
     console.log(n ? `\n${n} finding${n > 1 ? 's' : ''} in ${path.join(o.out, 'findings')}` : '\nno findings');
     if (n || this.changes || o.ci) console.log(`summary in ${report.write(o.out)}`);

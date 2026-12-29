@@ -590,6 +590,10 @@ test('a repro is judged by what it shows when run on its own', () => {
   assert.strictEqual(judge({ category: 'proto' }, r({ code: 1, err: 'RangeError: boom' })).shows, 'stops');
   assert.strictEqual(judge({ category: 'exec' }, r({ hits: ['exec'] })).shows, 'yes');
   assert.strictEqual(judge({ category: 'exec' }, r({ hits: ['path'] })).shows, 'no');
+  assert.strictEqual(judge({ category: 'crlf' }, r({ out: 'result: a=\nfzcanary:\n' })).shows, 'yes');
+  assert.strictEqual(judge({ category: 'crlf' }, r({ out: 'result: a=%0Afzcanary:\n' })).shows, 'no');
+  assert.strictEqual(judge({ category: 'slow' }, r({ timedOut: true, code: null })).shows, 'yes');
+  assert.strictEqual(judge({ category: 'diff' }, r({ timedOut: true, code: null })).shows, 'not checked');
   assert.strictEqual(judge({ category: 'proto' }, r({ code: 1, err: 'Error: Access to this API has been restricted\n  code: \'ERR_ACCESS_DENIED\'' })).shows, 'not checked');
 });
 
@@ -749,15 +753,24 @@ test('a line for cmd.exe is read by its own rules, and one for sh by the others'
 const ROOT = path.join(__dirname, '..');
 const SOURCES = ['fuzz.js', ...fs.readdirSync(path.join(ROOT, 'lib')).filter((f) => f.endsWith('.js')).map((f) => `lib/${f}`)];
 
+test('what was not tried goes to the report, without the paths of the disk', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-gaps-'));
+  const said = ["not opened: some/x.js (Cannot find package 'y' imported from /home/some one/app/no), some/z.js (it acts)", "not opened: a (Cannot find module 'C:\\Users\\Some One\\a.js')"].map(report.unplaced);
+  assert.deepStrictEqual(said, ["not opened: some/x.js (Cannot find package 'y' imported from <path>), some/z.js (it acts)", "not opened: a (Cannot find module '<path>')"]);
+  fs.writeFileSync(path.join(dir, 'gaps.json'), JSON.stringify(said));
+  assert.match(fs.readFileSync(report.write(dir), 'utf8'), /## What was not tried\n\n- not opened: some\/x\.js/);
+  fs.rmSync(dir, { recursive: true });
+});
+
 test('the source writes nowhere but the output folder, and opens no socket', () => {
   const { parse, walk } = require('../lib/instrument');
   const WRITES = /^(writeFile|appendFile|mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|symlink|link|truncate|ftruncate|chmod|chown|utimes|open|createWriteStream)(Sync)?$/;
   const NETWORK = new Set(['net', 'http', 'https', 'http2', 'tls', 'dgram', 'dns', 'cluster', 'undici', 'ws']);
   const known = {
-    'fuzz.js': ["path.join(this.o.out, 'changed.json')", "path.join(this.o.out, 'status.txt')", "path.join(this.o.out, 'throws.log')", "path.join(this.o.out, 'findings.log')", "path.join(this.o.out, '.fatal-modes')",
+    'fuzz.js': ["path.join(this.o.out, 'changed.json')", "path.join(o.out, 'gaps.json')", "path.join(this.o.out, 'status.txt')", "path.join(this.o.out, 'throws.log')", "path.join(this.o.out, 'findings.log')", "path.join(this.o.out, '.fatal-modes')",
       'dir', "path.join(dir, 'input.bin')", "path.join(dir, 'min.bin')", "path.join(dir, 'info.json')", "path.join(dir, this.o.auto ? 'repro.mjs' : 'repro.js')", "path.join(dir, `repro-${as.replace(/[^\\w.-]+/g, '_')}.mjs`)", "path.join(dir, 'repro-chain.mjs')",
       'file', "path.join(o.out, 'findings')", "path.join(o.out, 'calls.json')", 'path.dirname(out)', 'out'],
-    'lib/check.js': ['copy', "path.join(dir, 'info.json')"],
+    'lib/check.js': ['copy', "path.join(dir, 'test.mjs')", "path.join(dir, 'info.json')"],
     'lib/corpus.js': ['d', 'path.join(d, hash)'],
     'lib/deps.js': ["path.join(out, 'report.md')", "path.join(out, 'report.sarif')", 'out'],
     'lib/report.js': ['file', "path.join(dir, 'report.sarif')"],

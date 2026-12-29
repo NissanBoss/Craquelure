@@ -773,11 +773,13 @@ test('functions that do not do what their name says', { timeout: 200000 }, () =>
   finds(['--auto', dir], 'guard-out', ['escape', 'bypass', 'host', 'crlf', 'random']);
 });
 
-test('a validator next to a busier function is started on a text its own pattern accepts', { timeout: 60000 }, () => {
+test('a function next to a busier one is started on a text its own pattern accepts', { timeout: 60000 }, () => {
   const dir = pkg('valid', `
     exports.escapeRegExp = (s) => s.replace(/[.*+?^\${}()|]/g, (m) => String.fromCharCode(92) + m);
-    exports.isSlug = (s) => /^[a-z]{3}-\\d{5}-[a-z]{3}$/m.test(s);`);
-  assert.ok(fuzz(['--auto', dir, '--runs', '1'], path.join(base, 'valid-out')).includes('bypass'), said);
+    exports.isSlug = (s) => /^[a-z]{3}-\\d{5}-[a-z]{3}$/m.test(s);
+    exports.unit = (s) => { if (/^\\d+(px|em)!$/.test(s)) for (;;); return s.length; };`);
+  const found = fuzz(['--auto', dir, '--runs', '1'], path.join(base, 'valid-out'));
+  assert.ok(found.includes('bypass') && found.includes('hang'), said);
 });
 
 test('the same functions done well are silent', { timeout: 100000 }, () => {
@@ -1089,6 +1091,80 @@ test('a new version: the bug in what changed, and what it answers differently', 
   assert.ok(c.places.length >= 2 && c.places.some((p) => p.run), JSON.stringify(c.places));
   assert.ok(!c.places.some((p) => p.fn === 'point'));
   assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /## What changed/);
+});
+
+test('with --changed, what the older version already did is not new, and what was found is tried first next time', { timeout: 100000 }, () => {
+  const make = (version, more) => {
+    const dir = path.join(base, `grown-${version}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'grown', version, main: 'index.js' }));
+    fs.writeFileSync(path.join(dir, 'index.js'), `
+      const deep = (n) => n > 0 ? deep(n + 1) : 0;
+      exports.decode = (s) => {
+        if (typeof s !== 'string') return 0;
+        if (s.startsWith('#')) { let i = 0; while (s[1] === '#') i++; return i; }
+        ${more}
+        return s.length;
+      };`);
+    return dir;
+  };
+  const old = make('1.0.0', '');
+  const same = make('1.0.1', 'if (s === 5) return 5;');
+  const worse = make('1.1.0', "if (s.startsWith('(')) return deep(s.length);");
+  const out = path.join(base, 'grown-out');
+  const args = (dir, more) => ['--auto', dir, '--changed', old, '--ci', '--ignore', '^changed ', ...more];
+  assert.deepStrictEqual(fuzz(args(same, ['--time', '20', '--until', 'hang']), path.join(base, 'same-out')), ['hang'], said);
+  assert.match(said, /1 of 1 finding already in grown@1\.0\.0/);
+  assert.throws(() => fuzz(args(worse, ['--time', '40', '--until', 'hang,stack']), out), { status: 1 });
+  assert.match(said, /1 of 2 findings already in grown@1\.0\.0/);
+  assert.match(said, /\n1 new finding; failing the build/);
+  const list = report.load(out);
+  assert.deepStrictEqual(list.map((f) => [f.category, f.before]), [['stack', undefined], ['hang', 'grown@1.0.0']]);
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /- not new: grown@1\.0\.0 does the same with this input/);
+  const kept = fs.readdirSync(path.join(out, 'corpus'), { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => fs.readFileSync(path.join(e.parentPath || e.path, e.name), 'hex'));
+  for (const f of list) assert.ok(kept.includes(f.hex), `${f.id} is kept for the next run`);
+  fs.rmSync(path.join(out, 'findings'), { recursive: true });
+  assert.throws(() => fuzz(args(worse, ['--runs', '1']), out), { status: 1 });
+  assert.deepStrictEqual(report.load(out).map((f) => f.category).sort(), ['hang', 'stack']);
+});
+
+test('test.mjs fails while the bug is there and passes once it is fixed', { timeout: 100000 }, () => {
+  const bugs = `
+    const merge = (a, b) => { for (const k in b) { if (b[k] && typeof b[k] === 'object') merge(a[k] = a[k] || {}, b[k]); else a[k] = b[k]; } return a; };
+    exports.merge = (s) => { merge({}, JSON.parse(s)); return 1; };
+    exports.decode = (s) => { const deep = (n) => n > 0 ? deep(n + 1) : 0; if (s.startsWith('#')) { let i = 0; while (s[1] === '#') i++; } return s.startsWith('(') ? deep(s.length) : s.length; };`;
+  const dir = pkg('tested', bugs);
+  const out = path.join(base, 'tested-out');
+  finds(['--auto', dir], 'tested-out', ['pollution', 'stack', 'hang'], 60);
+  const home = path.join(base, 'tested-home');
+  fs.cpSync(dir, path.join(home, 'node_modules', 'tested'), { recursive: true });
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const passes = (cwd, file) => spawnSync(process.execPath, ['--test', file], { cwd, env, encoding: 'utf8' }).status === 0;
+  const files = fs.readdirSync(path.join(out, 'findings')).filter((id) => /^(pollution|stack|hang)-/.test(id)).map((id) => {
+    const to = path.join(home, `${id}.test.mjs`);
+    fs.copyFileSync(path.join(out, 'findings', id, 'test.mjs'), to);
+    return to;
+  });
+  assert.ok(files.length >= 3);
+  for (const f of files) assert.ok(!passes(home, f), f);
+  for (const f of files) fs.writeFileSync(path.join(dir, path.basename(f)), fs.readFileSync(f, 'utf8').replace(/(import \* as ns from |await import\()"tested"/, '$1"./index.js"'));
+  for (const f of files) assert.ok(!passes(dir, path.basename(f)), `${f} in its own repository`);
+  const fixed = 'exports.merge = (s) => { JSON.parse(s); return 1; }; exports.decode = (s) => s.length;';
+  fs.writeFileSync(path.join(dir, 'index.js'), fixed);
+  fs.writeFileSync(path.join(home, 'node_modules', 'tested', 'index.js'), fixed);
+  for (const f of files) assert.ok(passes(home, f) && passes(dir, path.basename(f)), `${f} once fixed`);
+  fs.rmSync(path.join(home, 'node_modules'), { recursive: true });
+  for (const f of files) assert.ok(!passes(home, f), `${f} without the package`);
+});
+
+test('a package that takes most of the time to load says how little was tried', { timeout: 60000 }, () => {
+  const dir = pkg('heavy', "const end = Date.now() + 2500; while (Date.now() < end); exports.parse = (s) => { if (typeof s !== 'string') throw new TypeError('text'); return s.length; };");
+  const out = path.join(base, 'heavy-out');
+  fuzz(['--auto', dir, '--time', '6', '--ci'], out);
+  assert.match(said, /^time +\d+ s loading and choosing, \d+ s fuzzing, \d+ s checking$/m);
+  assert.match(said, /^short +loading took \d of the 6 s, so only \S+ inputs ran; --time \d+ gives it what it asked for$/m);
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /## What was not tried\n\n- loading took/);
 });
 
 test('each new repro.mjs is run on its own and says whether it shows the bug', { timeout: 100000 }, () => {
