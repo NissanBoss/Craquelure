@@ -284,6 +284,34 @@ const named = (mode) => mode.split('|')[0].replace(/^new /, '').replace(/^\/[\w/
 const said = (text, name) => new RegExp(`(^|[^\\w$])${name.replace(/[.$]/g, '\\$&')}(?![\\w$])`).test(text);
 
 const oneLine = (s) => String(s).split('\n')[0].replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ');
+const WATCH = String.raw`{
+  const watched = { Object, Array, JSON, Math, Reflect };
+  for (const c of [Object, Array, Function, String, Number, Boolean, Symbol, RegExp, Promise, Map, Set, Error, Date, Object.getPrototypeOf(Uint8Array), Uint8Array, ArrayBuffer, DataView]) watched[c.name + '.prototype'] = c.prototype;
+  const { ownKeys, defineProperty, deleteProperty } = Reflect;
+  const { is, setPrototypeOf, getOwnPropertyDescriptor } = Object;
+  const read = (o, k) => setPrototypeOf(getOwnPropertyDescriptor(o, k) || {}, null);
+  const names = ownKeys(watched), parts = ['value', 'get', 'set', 'writable', 'enumerable', 'configurable'];
+  const before = names.map((n) => new Map(ownKeys(watched[n]).map((k) => [k, read(watched[n], k)])));
+  const globals = new Set(ownKeys(globalThis));
+  const undo = () => {
+    const seen = [], old = [];
+    const drop = (n, o, k, had) => { seen.push([n, k, read(o, k)]); if (!deleteProperty(o, k)) had(); };
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i], o = watched[n], was = before[i];
+      ownKeys(o).forEach((k) => { if (!was.has(k)) drop(n, o, k, () => was.set(k, read(o, k))); });
+      was.forEach((then, k) => {
+        const now = read(o, k);
+        if (!parts.every((p) => is(now[p], then[p]))) { seen.push([n, k, now]); old.push([o, k, then]); }
+      });
+    }
+    ownKeys(globalThis).forEach((k) => { if (!globals.has(k)) drop('globalThis', globalThis, k, () => globals.add(k)); });
+    old.forEach((x) => defineProperty(x[0], x[1], x[2]));
+    seen.forEach((x) => console.log('polluted: ' + x[0] + '[' + JSON.stringify(String(x[1])) + '] =', x[2].get || x[2].value));
+  };
+  process.on('uncaughtException', (e) => { undo(); console.log('then it threw:', String(e && e.message || e).split('\n')[0]); });
+  process.on('exit', undo);
+}`;
+
 function reproScript(f, body) {
   const head = [
     `// ${f.cat}: ${oneLine(f.sig)}`,
@@ -303,18 +331,9 @@ function reproScript(f, body) {
     }
   }
   if (f.cat !== 'pollution' && f.cat !== 'global') return head.join('\n') + body;
-  const watch = [
-    "const watched = { 'Object.prototype': Object.prototype, 'Array.prototype': Array.prototype, 'Function.prototype': Function.prototype, Object, globalThis };",
-    'const before = new Map(Object.entries(watched).map(([n, o]) => [n, new Set(Reflect.ownKeys(o))]));',
-    "process.on('uncaughtException', (e) => console.log('then it threw:', String(e && e.message || e).split('\\n')[0]));",
-    "process.on('exit', () => {",
-    '  for (const [n, o] of Object.entries(watched)) {',
-    '    for (const k of Reflect.ownKeys(o)) if (!before.get(n).has(k)) console.log(`polluted: ${n}[${JSON.stringify(String(k))}] =`, o[k]);',
-    '  }',
-    '});',
-    '',
-  ];
-  return head.concat(watch).join('\n') + body;
+  const lines = body.split('\n');
+  lines.splice(Math.max(0, lines.findIndex((l) => l.startsWith('const bytes = '))), 0, WATCH);
+  return head.concat(lines).join('\n');
 }
 
 class Session {

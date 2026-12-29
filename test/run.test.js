@@ -500,7 +500,20 @@ test('methods that need their object, defaults that hide arguments, an API left 
 test('a repro without a fuzzer shows the bug', { timeout: 100000 }, () => {
   const out = path.join(base, 'example');
   const dir = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('pollution'));
-  assert.match(execFileSync(process.execPath, [path.join(out, 'findings', dir, 'repro.js')], { encoding: 'utf8' }), /polluted: Object/);
+  const file = path.join(out, 'findings', dir, 'repro.js');
+  assert.match(execFileSync(process.execPath, [file], { encoding: 'utf8' }), /^polluted: /m);
+
+  const other = path.join(path.dirname(file), 'other.js');
+  const record = (type, value) => [type, value.length & 255, value.length >> 8, ...value];
+  const shows = (text, ...more) => {
+    const hex = Buffer.from([...Buffer.from('TLV1'), ...record(1, [...Buffer.from(text)]), ...more]).toString('hex');
+    fs.writeFileSync(other, fs.readFileSync(file, 'utf8').replace(/Buffer\.from\('[0-9a-f]+', 'hex'\)/, `Buffer.from('${hex}', 'hex')`));
+    return spawnSync(process.execPath, [other], { encoding: 'utf8' }).stdout;
+  };
+  assert.match(shows('__proto__.toString=1', ...record(3, [255, 255])), /^polluted: Object\.prototype\["toString"\] = 1\nthen it threw: Maximum call stack/);
+  for (const key of ['value', 'encoding', 'return']) assert.match(shows(`__proto__.${key}=1`), new RegExp(`^polluted: Object\\.prototype\\["${key}"\\] = 1$`, 'm'));
+  assert.doesNotMatch(shows('a.b=1'), /polluted/);
+  fs.rmSync(other);
 });
 
 test('the repro of a compiled package calls its default export', { timeout: 150000 }, () => {
