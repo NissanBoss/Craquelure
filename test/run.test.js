@@ -1587,6 +1587,12 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   assert.deepStrictEqual(fuzz(['--auto', safe, '--time', '8', '--ci'], path.join(base, 'tools-safe-out')), [], said);
 });
 
+test('the repro of a middleware that answers late waits for the answer', { timeout: 100000 }, () => {
+  const dir = pkg('tardy', "exports.go = async (req, res, next) => { await new Promise(setImmediate); if (!req.url.startsWith('/go/')) return next(); res.statusCode = 302; res.setHeader('Location', req.url.slice(3)); res.end(); };");
+  finds(['--auto', dir], 'tardy-out', ['redirect'], 60);
+  for (const f of read('tardy-out').filter((x) => x.category === 'redirect')) assert.deepStrictEqual(f.script, { shows: 'yes' }, f.id);
+});
+
 test('the repro of a server is run against its own port', { timeout: 100000 }, () => {
   const dir = pkg('ownport', `
     const http = require('http'), fs = require('fs'), path = require('path');

@@ -281,6 +281,32 @@ test('a request the way a middleware sees it', async () => {
   assert.ok(!web.takesRequest((text, opts) => {}));
 });
 
+test('a request that a server of Node turns down is not a request here', async () => {
+  const http = require('http');
+  const net = require('net');
+  const { readRequest } = require('../lib/web');
+  const server = http.createServer((req, res) => res.end('fine'));
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  const served = (text) => new Promise((ok) => {
+    let out = '';
+    const s = net.connect(server.address().port, '127.0.0.1');
+    s.write(text.replace(/\n/g, '\r\n').replace('\r\n\r\n', '\r\nConnection: close\r\n\r\n'), 'latin1');
+    s.setTimeout(5000, () => s.destroy()).on('data', (d) => { out += d; }).on('error', () => {}).on('close', () => ok(out.endsWith('fine\r\n0\r\n\r\n') || out.endsWith('fine')));
+  });
+  const ask = (line, ...headers) => [line, 'Host: h', ...headers].join('\n') + '\n\n';
+  const texts = [
+    ask('GET /go//\xadx HTTP/1.1'), ask('GET /\x7f HTTP/1.1'), ask('GET x+y://a/ HTTP/1.1'), ask('GET http://a/ HTTP/1.1'), ask('GET /a HTTP/1.1', 'A: b'),
+    ...['A', ': b', 'A b: c', 'A: \x01', 'A: \xe9', 'A:', 'Content-Length: x', 'Content-Length:', 'Content-Length: 0', 'Content-Length: 0\nContent-Length: 0', 'Expect: x', 'Transfer-Encoding: chunked\nContent-Length: 3'].map((h) => ask('GET / HTTP/1.1', h)),
+  ];
+  try {
+    for (const text of texts) {
+      let taken = true;
+      try { readRequest(Buffer.from(text, 'latin1')); } catch (e) { taken = false; }
+      assert.strictEqual(taken, await served(text), JSON.stringify(text));
+    }
+  } finally { server.close(); }
+});
+
 test('a way out of the code around a mark, wherever it lands', () => {
   const { escapes } = require('../lib/follow');
   const { codeInjected } = require('../lib/detect');
@@ -586,6 +612,7 @@ test('a repro is judged by what it shows when run on its own', () => {
   assert.strictEqual(judge(crash, r({})).shows, 'no');
   assert.strictEqual(judge(crash, r({ code: 1, err: "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x'" })).shows, 'cannot run');
   assert.strictEqual(judge({ category: 'pollution' }, r({ out: 'result: {}\npolluted: Object.prototype["x"] = 1\n' })).shows, 'yes');
+  for (const [to, shows] of [['//fzcanary', 'yes'], ['/\t/fzcanary', 'yes'], ['https:fzcanary', 'yes'], ['/a//fzcanary', 'no'], ['//h/fzcanary', 'no']]) assert.strictEqual(judge({ category: 'redirect' }, r({ out: `HTTP/1.1 302 Found\r\nLocation: ${to}\r\n\r\n` })).shows, shows, to);
   assert.strictEqual(judge({ category: 'proto' }, r({ out: 'result: {}' })).shows, 'runs');
   assert.strictEqual(judge({ category: 'proto' }, r({ code: 1, err: 'RangeError: boom' })).shows, 'stops');
   assert.strictEqual(judge({ category: 'exec' }, r({ hits: ['exec'] })).shows, 'yes');
