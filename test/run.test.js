@@ -773,6 +773,13 @@ test('functions that do not do what their name says', { timeout: 200000 }, () =>
   finds(['--auto', dir], 'guard-out', ['escape', 'bypass', 'host', 'crlf', 'random']);
 });
 
+test('a validator next to a busier function is started on a text its own pattern accepts', { timeout: 60000 }, () => {
+  const dir = pkg('valid', `
+    exports.escapeRegExp = (s) => s.replace(/[.*+?^\${}()|]/g, (m) => String.fromCharCode(92) + m);
+    exports.isSlug = (s) => /^[a-z]{3}-\\d{5}-[a-z]{3}$/m.test(s);`);
+  assert.ok(fuzz(['--auto', dir, '--runs', '1'], path.join(base, 'valid-out')).includes('bypass'), said);
+});
+
 test('the same functions done well are silent', { timeout: 100000 }, () => {
   const dir = pkg('sound', `
     const crypto = require('crypto');

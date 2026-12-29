@@ -491,7 +491,7 @@ out, the prototype is written, the input reaches the command or the path), runs
 to the end and has to be read, or does not show it, and why. That process has
 the same blocks as the worker, so a `repro.mjs` that proves a command injection
 never launches the command, and Node's permission model is on behind them. One
-that has to open a port is left unchecked, and says so.
+that starts a server only reaches its own port on `127.0.0.1`.
 
 **An OOM that takes the process down.** A worker's heap limit stops what grows
 little by little, but a single huge allocation (a string that doubles) makes V8
