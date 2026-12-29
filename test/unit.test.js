@@ -141,6 +141,12 @@ test('a prototype from the input is told from an honest one', () => {
   for (const v of [{}, [], Object.create(null), new Point(), new Map([['a', {}]]), { d: new Date(), b: Buffer.alloc(1) }]) assert.strictEqual(detect.graftedProto(v, none), null);
 });
 
+test('the same complaint about another input is the same finding', () => {
+  const said = (v) => { try { require('fs').readFileSync(v); } catch (e) { return oracle.normalize(e.message); } return null; };
+  assert.strictEqual(said('{"a""a":1,"b\0c'), said("x'y\0"));
+  assert.notStrictEqual(said('a\0'), said(undefined));
+});
+
 test('rejections are not bugs and bugs are not rejections', () => {
   const c = (e, g) => oracle.classify(e, g);
   assert.strictEqual(c(new RangeError('Maximum call stack size exceeded')), 'stack');

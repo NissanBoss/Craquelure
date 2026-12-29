@@ -1441,6 +1441,31 @@ export async function run(argv) {
   }
 });
 
+test('a package that sets the environment, holds on to its options or is one long line still loads', { timeout: 100000 }, () => {
+  const long = Array.from({ length: 20000 }, (_, i) => `function f${i}(a,b){if(a==="x${i}"&&b)return"q"===a;return a?b:0}`).join('');
+  finds(['--auto', files('settles', {}, {
+    'index.js': `process.env.PATH = __dirname + require('path').delimiter + process.env.PATH;
+Object.assign(process.env, process.env);
+const net = require('net'), cp = require('child_process');
+require('./long');
+exports.Pool = class { constructor(options) { options.pool = { options }; } open() { return 1; } start(port) { net.createServer(() => {}).listen(port); } };
+exports.show = (name) => cp.exec('show ' + name);`,
+    'long.js': long,
+  })], 'settles-out', ['exec'], 40);
+});
+
+test('a command that works in a folder of its own is followed there, by the repro too', { timeout: 100000 }, () => {
+  finds(['--auto', files('fetcher', { bin: 'cli.js' }, { 'cli.js': `#!/usr/bin/env node
+const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
+const [name] = process.argv.slice(2);
+if (!name) process.exit(1);
+fs.mkdtemp(path.join(os.tmpdir(), 'fetch-'), (e, dir) => {
+  process.chdir(dir);
+  cp.exec('npm install --prefix ' + dir.trim() + ' ' + name);
+});` })], 'fetcher-out', ['exec']);
+  assert.deepStrictEqual(infos('fetcher-out').find((x) => x.category === 'exec').script, { shows: 'yes' });
+});
+
 test('the tools of an MCP server are called with what their schema asks for', { timeout: 100000 }, () => {
   const server = (line) => `#!/usr/bin/env node
 import cp from 'node:child_process';
