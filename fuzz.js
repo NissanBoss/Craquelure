@@ -82,7 +82,7 @@ if (!process.env.FUZZ_NO_RELAUNCH) {
 const USAGE = `usage: craquelure <target.js> [options]
        craquelure --auto <package dir or file> [options]
        craquelure --deps <project dir> [options]
-       craquelure --scan <dir>
+       craquelure --scan <dir> [--reveal]
        craquelure --report <fuzz-out/target dir>
 
   -j, --jobs N        parallel workers (default 1)
@@ -104,6 +104,7 @@ const USAGE = `usage: craquelure <target.js> [options]
   --changed OLD       aim at the code that differs from this older version, and
                       compare the answers of both where it runs
   --no-stubs          with --auto: stop if a dependency is missing
+  --reveal            with --scan: print the keys it finds whole, not masked
   --no-cov            blind mode, no coverage feedback
   --no-inst           V8 coverage instead of instrumenting the source
   --deep-len N        largest input for the growth search (default 65536)
@@ -124,6 +125,7 @@ const USAGE = `usage: craquelure <target.js> [options]
   --mode M            mode for --repro / --minimize`;
 
 const QUIET = new Set(['ok', 'known', 'throw', 'internal']);
+const DEATHS = new Set(['oom', 'hang', 'crash']);
 const LOOSE = new Set(['hang', 'oom', 'slow', 'crash']);
 const BLIND = new Set(['hang', 'oom', 'crash']);
 const FOLLOWS = 8;
@@ -175,6 +177,7 @@ function parseArgs(argv) {
       case '--deps': o.deps = packages.real(path.resolve(val())); break;
       case '--changed': o.changed = packages.real(path.resolve(val())); break;
       case '--no-stubs': o.stubs = false; break;
+      case '--reveal': o.reveal = true; break;
       case '--no-inst': o.instrument = false; break;
       case '--deep-len': o.deepLen = num(a, val()); break;
       case '--internal': o.internal = true; break;
@@ -274,7 +277,8 @@ const EXPECT = {
   gadget: 'The first line is what a prototype pollution elsewhere would leave.',
 };
 
-const named = (mode) => mode.split('|')[0].replace(/^new /, '').replace(/\(.*$/, '').split('#')[0] || null;
+const few = (list, n) => list.slice(0, n).join(', ') + (list.length > n ? ` and ${list.length - n} more` : '');
+const named = (mode) => mode.split('|')[0].replace(/^new /, '').replace(/^\/[\w/-]+\.?/, '').replace(/\(.*$/, '').split('#')[0] || null;
 const said = (text, name) => new RegExp(`(^|[^\\w$])${name.replace(/[.$]/g, '\\$&')}(?![\\w$])`).test(text);
 
 const oneLine = (s) => String(s).split('\n')[0].replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ');
@@ -513,6 +517,7 @@ class Session {
   async handle(it, r, runner, initial) {
     if (initial) this.cats[r.cat] = (this.cats[r.cat] || 0) + 1;
     if ((r.sig && this.o.ignore.some((re) => re.test(r.sig))) || (r.stubbed && BLIND.has(r.cat))) r.cat = 'known';
+    if (/^bin [^>|]*\|args$/.test(it.mode) && DEATHS.has(r.cat)) r.cat = 'known';
     if (r.cat === 'internal' && this.o.internal && r.sig) await this.finding(it, r, runner);
 
     let fresh = null;
@@ -1204,6 +1209,8 @@ class Session {
       (info.kept && info.kept.length ? `keeps   ${info.kept.join(', ')}\n` : '') +
       (this.stubs.length ? `missing ${this.stubs.join(', ')}: stood in for; only injection and pollution count in what uses them\n` : '') +
       (info.unprobed ? `short   ${info.unprobed} ways of calling it were not tried: the package is slow and the time for choosing ran out\n` : '') +
+      (info.shut && info.shut.length ? `closed  not opened: ${few(info.shut, 6)}\n` : '') +
+      (info.unread && info.unread.length ? `unread  ${info.unread.length} file${info.unread.length > 1 ? 's' : ''} of the package that nothing opened, so nothing in them was tried: ${few(info.unread, 4)}\n` : '') +
       `inputs  ${seeds.length} seeds, ${resumed.length} resumed, ${extra.length} extra   dict ${user.length} given + ${auto.length} from source`);
     if (this.changes) console.log(this.describeChanges(false).join('\n'));
 
@@ -1420,7 +1427,7 @@ class Session {
 async function main() {
   const o = parseArgs(process.argv.slice(2));
   if (o.deps) { leave(await require('./lib/deps').main(o)); return; }
-  if (o.scan) { require('./lib/scan').main(o.scan); return; }
+  if (o.scan) { require('./lib/scan').main(o.scan, o.reveal); return; }
   if (o.report) { console.log(report.write(path.resolve(o.report))); process.exit(0); }
   if (!instrument.available() && o.instrument) console.log('acorn is not reachable in this Node, falling back to V8 coverage');
   o.instrument = o.instrument && instrument.available();

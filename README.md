@@ -85,7 +85,8 @@ npx craquelure targets/example.js --time 60
 out whether each function wants text, bytes, JSON, several arguments or an HTTP
 request, and fuzzes all of them at once. It is for knowing within a minute
 whether there is anything there. `--scan` reads the code without running it and
-says whether what reaches a dangerous function comes from a parameter.
+says whether what reaches a dangerous function comes from a parameter. Keys it
+finds in the source are masked; `--reveal` prints them whole.
 `targets/example.js` is a toy decoder with seven planted bugs: it checks that
 everything works and serves as a template.
 
@@ -121,6 +122,30 @@ default) and `-j` is how many are fuzzed at once; the first lines say how long
 it will take. The report ends with what was not tried and why: packages not
 installed, calls that only pass fixed values, files that could not be read.
 For a single dependency, `--auto ./node_modules/some-package --used-by .`.
+
+**Every entry of the package.** The bug is often not behind the main file. Each
+subpath in `exports` is opened too, patterns such as `./features/*` included,
+and its functions get modes of their own: `/run.log|str` is `log` from
+`some-package/run`, and the `repro.mjs` imports it from there. Up to 40 are
+opened, and those that say by name that they act when loaded (`./register`,
+`./polyfill`) are left alone. The first lines of the session say what was not
+opened and why, and how many files of the package nothing loaded. One of those
+can be given by itself: `--auto ./node_modules/some-package/lib/file.js`.
+
+**Commands and MCP servers.** What a package puts in `bin` is run as a program,
+in the same worker and with the same cut-offs. A command starts afresh for each
+input, its own modules loaded again, with the input as its arguments:
+`bin some-tool|args`. The first ones come from the flags and subcommands in its
+source and the command lines in its README. A server that speaks
+[MCP](https://modelcontextprotocol.io) over standard input is started once,
+asked for its tools, and each tool becomes a mode, called with arguments built
+from its schema: `bin some-server>git_log|json`. The fuzzers for MCP we know of
+([mcp-fuzzer](https://pypi.org/project/mcp-fuzzer/),
+[mcpfuzz](https://github.com/8endit/mcpfuzz)) talk to a running server from
+outside; here the server's code is instrumented, so an input that reaches a new
+branch is kept, and a shell command it builds is caught without being run. For a
+command only injection and pollution count: whoever types the arguments may
+read any file, name any host and wait as long as they like.
 
 **Coverage.** The target's code is instrumented as it loads: a counter per
 branch, with the operands of every comparison and the size of every allocation
@@ -538,6 +563,11 @@ status.txt     status, count per category and which mutation operators work
 ```
 
 Neither the report nor the reproducers contain paths from your disk.
+
+Each new `repro.mjs` is run in a process of its own, and the report says whether
+it shows the bug. One that starts a server is checked too: that process can
+listen on `127.0.0.1` and connect to the ports it opened itself, and to nothing
+else.
 
 **Already reported** findings go in `reported.txt`, in the folder you run it from, one line
 per bug with the package, the category and a piece of the signature or stack:
@@ -1058,6 +1088,17 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   if there was a bug there, it gets away. And it does not know which arguments
   an attacker controls: an `arg` in an option meant for the developer is
   nothing. The reader decides that.
+- **Entries nobody names.** Files that neither the main entry nor `exports`
+  reach are counted at the start, not tried. Declarations are read for the main
+  entry only, and subpaths compete for a limited number of modes.
+- **Commands and servers that need something first.** A server that asks for a
+  key, an argument or a login before it answers is reported as closed, with what
+  it said; environment variables you set are passed on. Only tools are called,
+  not prompts or resources, and only over standard input, not HTTP. A command
+  that takes more than a quarter of a second to start is left out, one that asks
+  questions on the terminal gets none answered, and what `commander` or `yargs`
+  keep is reset, but not what another dependency keeps between runs. Commands
+  written as ES modules need Node 22.15 or later.
 - **The host a plugin gets is a stand-in.** It answers everything and refuses
   nothing. A plugin that checks its host, waits for a value it computes from it,
   or needs two events in the right order stays idle. Methods are only called
@@ -1217,10 +1258,13 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   inside a regex or engine code, the worker is paused through the inspector
   before it is killed.
 - **Nothing it tests actually happens.** No commands, no writes, no
-  connections.
+  connections. The one exception is the check of a reproducer that starts a
+  server, which talks to itself on `127.0.0.1`.
 - **No dependencies and nothing to compile.** What the runtime already does
   (coverage, inspector, heap limits per worker) is not reimplemented; the one
   piece of borrowed code is the acorn parser, vendored with its license. Node 22
   or newer; instrumenting ES modules needs 22.15 or later.
 - **It writes nothing outside its output folder.** Corpora you give it are
-  read, never touched.
+  read, never touched; only `--minimize` leaves its result next to the file you
+  name, as `.min`. A test reads the source and fails if a new write or any
+  network code appears in it.

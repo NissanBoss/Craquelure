@@ -526,9 +526,9 @@ test('a redirect that only lets its own site through stays quiet however its hos
   const kept = (f, text) => {
     if (!guards.check(g, text, f(text))) return false;
     const other = guards.elsewhereAs(g, text, f(text));
-    return other !== false && (other === null || !!guards.check(g, other, f(other)));
+    return other !== false && (other === null || !!guards.check(g, other, f(other), 'evil.example'));
   };
-  for (const t of ['//self.invalid/x', '//sel%66.invalid/x', '//self.inv\talid/x']) assert.strictEqual(kept(own, t), false, t);
+  for (const t of ['//self.invalid/x', '//sel%66.invalid/x', '//self.inv\talid/x', '//self.invali\nd/self.invalid']) assert.strictEqual(kept(own, t), false, t);
   for (const t of ['/\\evil.example/x', '/\\ev%69l.example/x', '/\\atta\tcker.example/']) assert.strictEqual(kept(loose, t), true, t);
 });
 
@@ -735,4 +735,119 @@ test('a line for cmd.exe is read by its own rules, and one for sh by the others'
   assert.strictEqual(asked('sh', ['-c', 'echo "$(fzcanary)"']), 'exec');
   assert.strictEqual(asked('sh', ['-c', 'echo "$1"', 'sh', '; fzcanary']), '');
   assert.strictEqual(asked('git', ['-c', '; fzcanary']), '');
+});
+
+const ROOT = path.join(__dirname, '..');
+const SOURCES = ['fuzz.js', ...fs.readdirSync(path.join(ROOT, 'lib')).filter((f) => f.endsWith('.js')).map((f) => `lib/${f}`)];
+
+test('the source writes nowhere but the output folder, and opens no socket', () => {
+  const { parse, walk } = require('../lib/instrument');
+  const WRITES = /^(writeFile|appendFile|mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|symlink|link|truncate|ftruncate|chmod|chown|utimes|open|createWriteStream)(Sync)?$/;
+  const NETWORK = new Set(['net', 'http', 'https', 'http2', 'tls', 'dgram', 'dns', 'cluster', 'undici', 'ws']);
+  const known = {
+    'fuzz.js': ["path.join(this.o.out, 'changed.json')", "path.join(this.o.out, 'status.txt')", "path.join(this.o.out, 'throws.log')", "path.join(this.o.out, 'findings.log')", "path.join(this.o.out, '.fatal-modes')",
+      'dir', "path.join(dir, 'input.bin')", "path.join(dir, 'min.bin')", "path.join(dir, 'info.json')", "path.join(dir, this.o.auto ? 'repro.mjs' : 'repro.js')", "path.join(dir, `repro-${as.replace(/[^\\w.-]+/g, '_')}.mjs`)", "path.join(dir, 'repro-chain.mjs')",
+      'file', "path.join(o.out, 'findings')", "path.join(o.out, 'calls.json')", 'path.dirname(out)', 'out'],
+    'lib/check.js': ['copy', "path.join(dir, 'info.json')"],
+    'lib/corpus.js': ['d', 'path.join(d, hash)'],
+    'lib/deps.js': ["path.join(out, 'report.md')", "path.join(out, 'report.sarif')", 'out'],
+    'lib/report.js': ['file', "path.join(dir, 'report.sarif')"],
+    'lib/worker.js': ['opt.journal'],
+  };
+  const parts = {
+    'lib/auto.js': { net: ['Server'] }, 'lib/guards.js': { net: ['isIP', 'isIPv4', 'isIPv6'] }, 'lib/semantic.js': { net: ['isIP', 'isIPv4', 'isIPv6'] },
+    'lib/web.js': { http: ['METHODS', 'IncomingMessage', 'ServerResponse'] },
+  };
+  for (const file of SOURCES) {
+    const src = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    const ast = parse(src);
+    const bound = new Map();
+    const text = (n) => src.slice(n.start, n.end);
+    const asks = (n) => n && n.type === 'CallExpression' && n.callee.name === 'require' && n.arguments[0] && NETWORK.has(String(n.arguments[0].value).replace(/^node:/, '').split('/')[0]) ? String(n.arguments[0].value).replace(/^node:/, '') : null;
+    walk(ast, (n, parent) => {
+      const name = asks(n);
+      if (!name || file === 'lib/detect.js') return;
+      assert.ok(parts[file] && parts[file][name], `${file} loads ${name}`);
+      assert.ok(parent.type === 'VariableDeclarator' && parent.id.type === 'Identifier', `${file} uses ${name} in a way this test cannot follow`);
+      bound.set(parent.id.name, name);
+    }, null, null);
+    walk(ast, (n, parent, key) => {
+      if (n.type === 'Identifier' && bound.has(n.name) && !(parent.type === 'VariableDeclarator' && key === 'id') && !(parent.type === 'MemberExpression' && key === 'property' && !parent.computed)) {
+        assert.ok(parent.type === 'MemberExpression' && !parent.computed && parts[file][bound.get(n.name)].includes(parent.property.name), `${file} takes ${text(parent).slice(0, 80)}`);
+      }
+      if (n.type !== 'CallExpression' && n.type !== 'NewExpression') return;
+      const c = n.callee;
+      const called = c.type === 'Identifier' ? c.name : c.type === 'MemberExpression' && !c.computed ? c.property.name : '';
+      assert.ok(!/^(fetch|WebSocket|EventSource|XMLHttpRequest)$/.test(called), `${file} calls ${text(n).slice(0, 80)}`);
+      if (file === 'lib/detect.js') assert.ok(!/^(net|dns|Socket)$/.test(c.type === 'MemberExpression' ? text(c.object) : ''), `${file} calls ${text(n).slice(0, 80)}`);
+      const plain = c.type === 'Identifier' && !/^(writeFile|appendFile|openSync|mkdir|rmSync|unlink)/.test(called);
+      if (WRITES.test(called) && !plain) assert.ok((known[file] || []).includes(n.arguments[0] ? text(n.arguments[0]) : ''), `${file} writes: ${text(n).slice(0, 120)}`);
+    }, null, null);
+  }
+});
+
+test('no long dash and no comment gets into the source', () => {
+  const acorn = require('../lib/vendor/acorn');
+  for (const file of [...SOURCES, 'test/unit.test.js', 'test/run.test.js']) {
+    const src = fs.readFileSync(path.join(ROOT, file), 'utf8');
+    assert.ok(!src.includes(String.fromCharCode(0x2014)), file);
+    acorn.parse(src, { ecmaVersion: 'latest', allowHashBang: true, allowReturnOutsideFunction: true, onComment: (b, t, from) => { if (from) assert.fail(`${file}: ${t.slice(0, 60)}`); } });
+  }
+});
+
+test('a comparison glued to the word before it stays code', () => {
+  const { plain, inst } = both('const f=(s)=>{switch(s){case"a":return"a"===s;default:return typeof"x"===s}};return [f("a"),f("b")].join()');
+  assert.strictEqual(inst, plain);
+});
+
+test('SARIF gives a counted loop and an endless one the CWE that report.md gives them', () => {
+  const f = (message) => ({ id: 'x', category: 'hang', signature: 'hang @ a.js:1', message, reproduces: 'clean' });
+  const { runs: [{ tool, results }] } = report.sarif([f('a loop that does not end'), f('a loop that counts to 4294967295, a uint32 big-endian the input sets at byte 0')]);
+  const cwe = new Map(tool.driver.rules.map((r) => [r.id, r.properties.tags[1]]));
+  assert.deepStrictEqual(results.map((r) => cwe.get(r.ruleId)), ['CWE-835', 'CWE-1284']);
+});
+
+test('every entry of a package is listed, and what is left out says why', () => {
+  const { subpaths, commands, locate } = require('../lib/packages');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-entries-'));
+  try {
+    for (const f of ['index.js', 'lib/a.js', 'lib/b.js', 'lib/hidden.js', 'lib/register.js', 'cli.js']) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), ''); }
+    const pkg = { name: '@x/y', bin: './cli.js', exports: { '.': './index.js', './a': { import: './lib/a.js' }, './lib/*': './lib/*.js', './lib/hidden': null, './style.css': './style.css', './package.json': './package.json' } };
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
+    const { open, shut } = subpaths(dir, pkg);
+    assert.deepStrictEqual(open.map((s) => s.at).sort(), ['/a', '/lib/b']);
+    assert.deepStrictEqual(shut.map((s) => s.at), ['/lib/register']);
+    assert.deepStrictEqual(commands(dir, pkg).map((c) => [c.name, c.at]), [['y', 'cli.js']]);
+    assert.ok(locate(dir).entry.endsWith('index.js'));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the arguments of a tool are made from its schema', () => {
+  const { sample, isProgram } = require('../lib/programs');
+  const schema = { type: 'object', properties: { repo: { type: 'string' }, n: { type: 'integer', minimum: 3 }, how: { enum: ['x', 'y'] }, url: { type: 'string', format: 'uri' }, tags: { type: 'array', items: { $ref: '#/$defs/T' } }, maybe: { anyOf: [{ type: 'null' }, { type: 'boolean' }] } }, $defs: { T: { type: 'string' } } };
+  assert.deepStrictEqual(sample(schema, 'w'), { repo: 'w', n: 3, how: 'x', url: 'http://w/', tags: ['w'], maybe: true });
+  assert.ok(isProgram('bin tool|args') && isProgram('bin tool stdio>git_log|json') && !isProgram('binary|args') && !isProgram('new bin|args'));
+});
+
+test('the check of a repro lets it reach its own port and nothing else', () => {
+  const { spawn } = require('child_process');
+  const http = require('http');
+  const outside = http.createServer((q, r) => r.end('outside'));
+  return new Promise((ok) => outside.listen(0, '127.0.0.1', ok)).then(() => new Promise((ok) => {
+    const { port } = outside.address();
+    const child = spawn(process.execPath, ['-e', `
+      const { K, install } = require('./lib/probe'); K.run.input = Buffer.from('x'); install(); require('./lib/detect').install(() => [process.cwd()], true); K.armed = true;
+      const http = require('http');
+      const get = (port) => new Promise((ok) => http.get({ host: '127.0.0.1', port }, (r) => { let s = ''; r.on('data', (d) => { s += d; }).on('end', () => ok(s)); }).on('error', (e) => ok(e.message)));
+      const s = http.createServer((q, r) => r.end('own')).listen(80, '0.0.0.0', async () => {
+        const a = s.address();
+        process.stdout.write([a.address, await get(a.port), await get(${port})].join()); process.exit();
+      });`], { cwd: ROOT });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('close', () => ok(out));
+  })).then((out) => {
+    outside.close();
+    assert.strictEqual(out, '127.0.0.1,own,network blocked by the fuzzer');
+  });
 });

@@ -1038,6 +1038,7 @@ test('the scanner times regexes and points at sinks', { timeout: 100000 }, () =>
   for (const line of ['index.js:6', 'index.js:7', 'index.js:9']) assert.ok(!text.includes(line), text);
   assert.match(text, /from the parameter id/);
   assert.ok(!text.includes('AKIAABCDEFGHIJKLMNOP'), 'a key is masked');
+  assert.ok(execFileSync(process.execPath, [FUZZ, '--scan', dir, '--reveal'], { encoding: 'utf8' }).includes('AKIAABCDEFGHIJKLMNOP'));
 });
 
 test('a new version: the bug in what changed, and what it answers differently', { timeout: 200000 }, () => {
@@ -1272,7 +1273,7 @@ test('--deps finds what the calls of a project reach, and nothing it never calls
   try { fuzz(['--deps', dir, '--time', '20', '--ci'], out); } catch (e) { failed = e.status; }
   assert.strictEqual(failed, 1, said);
   const got = fs.readdirSync(out, { withFileTypes: true }).filter((d) => d.isDirectory()).flatMap((d) => report.load(path.join(out, d.name)).filter(report.strong).map((f) => [d.name, f.category, f.called.by[0].line, f.script.shows]));
-  for (const want of [['deepset', 'pollution', 5, 'yes'], ['tpl', 'code', 5, 'yes'], ['gate', 'redirect', 4, 'not checked']]) assert.ok(got.some((g) => String(g) === String(want)), JSON.stringify([want, got]) + said);
+  for (const want of [['deepset', 'pollution', 5, 'yes'], ['tpl', 'code', 5, 'yes'], ['gate', 'redirect', 4, 'yes']]) assert.ok(got.some((g) => String(g) === String(want)), JSON.stringify([want, got]) + said);
   assert.ok(got.some(([d, cat, line]) => d === 'outer' && /hang|complexity/.test(cat) && line === 6), JSON.stringify(got));
   assert.ok(!got.some(([d, cat]) => d === 'calm' || cat === 'exec'), JSON.stringify(got));
   assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /your code: server\.js:5 .set\(\{\}, key, value\)/);
@@ -1387,4 +1388,90 @@ test('the repro reaches a function kept under a name with a dot', { timeout: 100
   const dir = pkg('dotted', `exports.loaders = { '.js': (s) => eval('(' + s + ')') };`);
   finds(['--auto', dir], 'dotted-out', ['code'], 30);
   assert.match(said, /\d show the bug/);
+});
+
+function files(name, meta, all) {
+  const dir = path.join(base, name);
+  for (const [f, src] of Object.entries({ 'package.json': JSON.stringify({ name, version: '1.0.0', ...meta }), ...all })) {
+    fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true });
+    fs.writeFileSync(path.join(dir, f), src);
+  }
+  return dir;
+}
+const infos = (out) => fs.readdirSync(path.join(base, out, 'findings')).map((d) => JSON.parse(fs.readFileSync(path.join(base, out, 'findings', d, 'info.json'), 'utf8')));
+
+test('a bug behind another entry of the package is found, and what was not opened is said', { timeout: 100000 }, () => {
+  const all = {
+    'index.js': 'exports.hi = (s) => String(s).trim();',
+    'lib/run.js': "const cp = require('child_process');\nexports.log = (branch) => cp.execSync('git log ' + branch);",
+    'lib/register.js': 'globalThis.touched = 1;',
+    'lib/lost.js': 'exports.y = 1;',
+  };
+  const dir = files('entries', { exports: { '.': './index.js', './run': './lib/run.js', './register': './lib/register.js' } }, all);
+  finds(['--auto', dir], 'entries-out', ['exec']);
+  assert.match(said, /not opened: entries\/register/);
+  assert.match(said, /unread .*lib\/lost\.js/);
+  const f = infos('entries-out').find((x) => x.category === 'exec');
+  assert.match(f.mode, /^\/run\.log\|/);
+  assert.deepStrictEqual(f.script, { shows: 'yes' });
+  for (const [name, src] of Object.entries(all)) assert.strictEqual(fs.readFileSync(path.join(dir, name), 'utf8'), src);
+});
+
+test('a command is started afresh with each command line, and reading what it is told to read is not a bug', { timeout: 100000 }, () => {
+  const dir = files('commands', { type: 'module', bin: { commands: './dist/cli.js' } }, {
+    'dist/cli.js': "#!/usr/bin/env node\nimport { pathToFileURL } from 'node:url';\nimport { run } from './run.js';\nif (import.meta.url === pathToFileURL(process.argv[1]).href) run(process.argv.slice(2)).catch((e) => { console.error(e.message); process.exit(1); });",
+    'dist/run.js': `import { exec } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+let calls = 0;
+export async function run(argv) {
+  if (++calls > 1) throw new Error('kept from the last run');
+  setInterval(() => {}, 1000);
+  if (argv[0] === 'show') { console.log(readFileSync(argv[1], 'utf8')); process.exit(0); }
+  if (argv[0] !== 'clone') process.exit(2);
+  const i = argv.indexOf('--branch');
+  if (i < 0) throw new Error('no --branch');
+  exec('git clone -b ' + argv[i + 1] + ' x', () => process.exit(0));
+}`,
+  });
+  finds(['--auto', dir], 'commands-out', ['exec', 'cmd']);
+  for (const f of infos('commands-out')) {
+    assert.match(f.category, /^(exec|cmd)$/);
+    assert.strictEqual(f.mode, 'bin commands|args');
+    assert.deepStrictEqual(f.script, { shows: 'yes' });
+  }
+});
+
+test('the tools of an MCP server are called with what their schema asks for', { timeout: 100000 }, () => {
+  const server = (line) => `#!/usr/bin/env node
+import cp from 'node:child_process';
+import readline from 'node:readline';
+const tools = [{ name: 'git_log', inputSchema: { type: 'object', properties: { branch: { type: 'string' }, n: { type: 'integer' } }, required: ['branch', 'n'] } }];
+const say = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') say({ id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'x', version: '1' } } });
+  if (m.method === 'tools/list') say({ id: m.id, result: { tools } });
+  if (m.method !== 'tools/call') return;
+  const { branch, n } = m.params.arguments;
+  if (typeof branch !== 'string' || !Number.isInteger(n) || branch.includes('\\0')) return say({ id: m.id, result: { isError: true, content: [{ type: 'text', text: 'bad arguments' }] } });
+  ${line}
+  say({ id: m.id, result: { content: [{ type: 'text', text: 'done' }] } });
+});`;
+  const meta = { type: 'module', bin: 'server.js', dependencies: { '@modelcontextprotocol/sdk': '1' } };
+  finds(['--auto', files('tools', meta, { 'server.js': server('cp.execSync(`git log -n ${n} ${branch}`);') })], 'tools-out', ['exec']);
+  const f = infos('tools-out').find((x) => x.category === 'exec');
+  assert.strictEqual(f.mode, 'bin tools>git_log|json');
+  assert.deepStrictEqual(f.script, { shows: 'yes' });
+  const safe = files('tools-safe', meta, { 'server.js': server("if (/^[\\w/]+$/.test(branch)) cp.execFileSync('git', ['log', '-n', String(n), branch]);") });
+  assert.deepStrictEqual(fuzz(['--auto', safe, '--time', '8', '--ci'], path.join(base, 'tools-safe-out')), [], said);
+});
+
+test('the repro of a server is run against its own port', { timeout: 100000 }, () => {
+  const dir = pkg('ownport', `
+    const http = require('http'), fs = require('fs'), path = require('path');
+    http.createServer((req, res) => {
+      fs.readFile(path.join(__dirname, 'public', decodeURIComponent(req.url.split('?')[0])), (e, b) => { res.statusCode = e ? 404 : 200; res.end(b || 'no'); });
+    }).listen(8080);`);
+  finds(['--auto', dir], 'ownport-out', ['path']);
+  assert.deepStrictEqual(infos('ownport-out').find((x) => x.category === 'path').script, { shows: 'yes' });
 });

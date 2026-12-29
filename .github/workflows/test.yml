@@ -23,11 +23,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: tests
-        run: node --test --test-concurrency=1 || node --test --test-concurrency=1
+        run: node --test --test-concurrency=1
         env:
           FUZZ_TESTS: steady
       - name: tests that depend on the speed of the machine
         continue-on-error: true
-        run: node --test --test-concurrency=1 test/run.test.js || node --test --test-concurrency=1 test/run.test.js
+        run: node --test --test-concurrency=1 test/run.test.js
         env:
           FUZZ_TESTS: timed
