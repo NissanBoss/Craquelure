@@ -129,6 +129,9 @@ test('paths count only when they leave the root', () => {
   assert.ok(!detect.pathEscapes('a/fzcanary', root));
   assert.ok(!detect.pathEscapes('a/../fzcanary', root));
   assert.ok(!detect.pathEscapes('../other', root));
+  const tmp = require('os').tmpdir();
+  for (const p of ['app-17-fzcanary', 'app-17-..fzcanary', ...(path.sep === '/' ? ['app-17-\\..\\fzcanary'] : [])]) assert.ok(!detect.pathEscapes(path.join(tmp, p), root), p);
+  for (const p of [path.join(tmp, 'fzcanary'), path.join(tmp, 'x', 'app-fzcanary'), path.join(tmp, 'app-', '..', '..', 'fzcanary'), `${tmp}/../app-fzcanary`]) assert.ok(detect.pathEscapes(p, root), p);
 });
 
 test('a prototype from the input is told from an honest one', () => {

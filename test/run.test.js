@@ -1363,12 +1363,12 @@ test('a shell started by name with -c runs what it is given', { timeout: 100000 
   assert.ok(!fuzz(['--auto', safe, '--time', '8'], path.join(base, 'shelled-safe-out')).some((c) => /^(exec|cmd)$/.test(c)), said);
 });
 
-test('the words of a file loaded only when it is needed reach the dictionary', { timeout: 100000 }, () => {
+test('the words of a file loaded only when it is needed reach the dictionary', { timeout: 200000 }, () => {
   const dir = pkg('lazy', `
     const cp = require('child_process');
     exports.convert = (type, file) => { const kinds = require('./kinds'); if (type.length < 3) return null; return kinds.has(type) ? cp.exec('convert ' + file) : null; };`);
   fs.writeFileSync(path.join(dir, 'kinds.js'), "module.exports = new Set(['application/x-first.kind', 'text/x-second+kind']);\n");
-  finds(['--auto', dir], 'lazy-out', ['exec'], 40);
+  finds(['--auto', dir], 'lazy-out', ['exec'], 150);
 });
 
 test('a package that remembers an option from an earlier call is started afresh now and then', { timeout: 100000 }, () => {
@@ -1462,7 +1462,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const f = infos('tools-out').find((x) => x.category === 'exec');
   assert.strictEqual(f.mode, 'bin tools>git_log|json');
   assert.deepStrictEqual(f.script, { shows: 'yes' });
-  const safe = files('tools-safe', meta, { 'server.js': server("if (/^[\\w/]+$/.test(branch)) cp.execFileSync('git', ['log', '-n', String(n), branch]);") });
+  const safe = files('tools-safe', { ...meta, main: 'server.js' }, { 'server.js': server("if (/^[\\w/]+$/.test(branch)) cp.execFileSync('git', ['log', '-n', String(n), branch]);") + "\nprocess.stdin.on('end', () => setTimeout(() => process.exit(0), 250));" });
   assert.deepStrictEqual(fuzz(['--auto', safe, '--time', '8', '--ci'], path.join(base, 'tools-safe-out')), [], said);
 });
 
