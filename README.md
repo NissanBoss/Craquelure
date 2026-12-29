@@ -795,6 +795,12 @@ path that has to stay inside a folder).
 
 ### Measured
 
+These figures come from 0.8.0 and the versions before it, and they are not
+measured again for each release: that takes hours of runs and reading the
+reports one by one. 0.9.0 reaches more of each package (every entry, its
+commands, its MCP servers), so it should do clearly better than what follows.
+That is what to expect, not something measured.
+
 The public one first.
 [SecBench.js](https://github.com/cristianstaicu/SecBench.js) (ICSE 2023)
 collects published vulnerabilities in npm packages, each with the vulnerable
