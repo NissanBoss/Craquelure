@@ -566,6 +566,22 @@ test('memory kept, state shared, process ended, quoting for the wrong shell', { 
   finds(['--auto', dir], 'habits-out', ['leak', 'state', 'exit', 'cmd']);
 });
 
+test('memory kept is seen when every input it takes is short', { timeout: 100000 }, () => {
+  const file = path.join(base, 'short.js');
+  fs.writeFileSync(file, `const seen = [];
+    module.exports = {
+      modes: ['keep'],
+      coverage: __filename,
+      seeds: () => [[...Buffer.from('abc')]],
+      run(bytes) {
+        const text = Buffer.from(bytes).toString('latin1');
+        if (!/^(abc)+$/.test(text)) throw new Error('not kept');
+        seen.push(text + '!');
+      },
+    };`);
+  finds([file], 'short-out', ['leak'], 60);
+});
+
 test('honest caches, counters and clocks are not leaks or state', { timeout: 100000 }, () => {
   const dir = pkg('tidy', `
     const cache = new Map();
@@ -1209,6 +1225,22 @@ test('a regex the package puts together is pumped like one written whole', { tim
   const at = path.join(out, 'findings');
   const { script } = JSON.parse(fs.readFileSync(path.join(at, fs.readdirSync(at).find((d) => d.startsWith('complexity')), 'info.json')));
   assert.ok(script.shows === 'runs', JSON.stringify(script));
+});
+
+test('a growth cut short by a hang is measured again', { timeout: 100000 }, () => {
+  const dir = pkg('cut', `const { threadId } = require('worker_threads');
+    const spin = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+    exports.size = (s) => {
+      if (typeof s !== 'string') return 0;
+      if (/^qx7:\\d+\\.?\\d+$/.test(s.slice(0, 60)) && /^qx7:0{20}/.test(s)) spin(threadId > 1 ? (s.length / 400) ** 2 : s.length > 5000 ? 1500 : 0);
+      return s.length;
+    };`);
+  const out = path.join(base, 'cut-out');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.FUZZ_NO_RELAUNCH;
+  const log = execFileSync(process.execPath, [FUZZ, '--auto', dir, '--time', '40', '-j', '1', '--seed', '1', '-o', out, '--until', 'complexity'], { env, encoding: 'utf8', stdio: 'pipe', timeout: 90000 });
+  assert.ok(fs.readdirSync(path.join(out, 'findings')).some((d) => d.startsWith('complexity')), log);
 });
 
 test('a regex reached only from the hundredth export, or handed back by one, is pumped', { timeout: 150000 }, () => {

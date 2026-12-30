@@ -921,15 +921,15 @@ class Session {
 
   async pump(runner) {
     const t0 = Date.now();
-    await this.pumpOnce(runner);
-    runner.nextPump = Date.now() + Math.max(this.rePumps.length || this.aims.length ? 10 : this.toPump.length ? 100 : 400, 5 * (Date.now() - t0));
+    const again = await this.pumpOnce(runner);
+    runner.nextPump = Date.now() + Math.max(this.rePumps.length || this.aims.length ? 10 : this.toPump.length ? 100 : 400, again ? 0 : 5 * (Date.now() - t0));
   }
 
   async pumpOnce(runner) {
     const planned = this.nextAim() || this.rePumps.pop();
     const e = planned ? { mode: planned.mode } : this.toPump.length ? this.toPump.pop() : this.pick();
     const had = this.findings.size;
-    let promising = false;
+    let promising = false, cut = false;
     for (let i = 0; i < (planned ? 1 : 4) && !this.stop; i++) {
       const p = planned ? planned.p : guided.pickPump(e.bytes, this.rng, this.mut.token());
       if (!p) continue;
@@ -942,6 +942,7 @@ class Session {
         promising = true;
         const x = list[Math.min(list.length - 1, r.at || 0)];
         await this.handle({ bytes: x.bytes, mode: e.mode, ops: [] }, r, runner, false);
+        cut = r.cat === 'hang' && r.at >= 4 && this.findings.size > had;
         break;
       }
       this.execs += r.runs.length;
@@ -953,7 +954,9 @@ class Session {
       const g = guided.growth(r.runs);
       if (g) { promising = true; await this.superlinear(p, e.mode, g, runner); }
     }
-    if (planned && promising && this.findings.size === had && (planned.tries || 0) < 3) this.rePumps.splice(Math.max(0, this.rePumps.length - 6), 0, { ...planned, tries: (planned.tries || 0) + 1 });
+    if (!planned || !promising || (!cut && this.findings.size > had) || planned.tries >= 3) return false;
+    this.rePumps.splice(cut ? this.rePumps.length : Math.max(0, this.rePumps.length - 6), 0, { ...planned, tries: (planned.tries || 0) + 1 });
+    return cut;
   }
 
   async leak(runner) {
@@ -964,9 +967,13 @@ class Session {
     const key = `leak|leak (${e.mode})`;
     this.inflight.add(key);
     try {
-      const pool = this.rng.chance(0.5) ? Array.from({ length: 120 }, () => this.mut.mutate(e, this.corpus).bytes) : [e.bytes];
+      let pool = this.rng.chance(0.5) ? Array.from({ length: 120 }, () => this.mut.mutate(e, this.corpus).bytes) : [e.bytes];
       const cycle = (list) => (n) => Array.from({ length: n }, (_, i) => list[i % list.length]);
-      if (!await this.grown(runner, e, cycle(pool), 6, 120)) return;
+      if (!await this.grown(runner, e, cycle(pool), 6, 120)) {
+        if (pool.length > 1 || !e.bytes.length || e.bytes.length >= 64) return;
+        pool = [Buffer.concat(Array(Math.ceil(64 / e.bytes.length)).fill(e.bytes))];
+        if (!await this.grown(runner, e, cycle(pool), 6, 120)) return;
+      }
       await runner.restart();
       if (!await this.grown(runner, e, cycle(pool), 8, 400)) { this.flaky++; return; }
       let one = null, again = 0;
