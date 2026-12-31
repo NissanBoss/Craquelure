@@ -1788,6 +1788,23 @@ test('a package that remembers an option from an earlier call is started afresh 
   assert.doesNotMatch(said, /did not finish loading|worker gone/);
 });
 
+test('a file said to be there that cannot be opened is not a finding, and a server exported ready made has a repro', { timeout: 200000 }, () => {
+  const dir = pkg('there', `
+    const fs = require('fs'), http = require('http');
+    http.createServer((req, res) => {
+      const file = __dirname + '/' + req.url.replace(/[^a-z.]/g, '').replace(/^[.]+/, '');
+      fs.stat(file, (e, s) => (e || !s.isFile() ? res.end() : fs.createReadStream(file).pipe(res)));
+    }).listen(8888);`);
+  assert.ok(!fuzz(['--auto', dir, '--time', '15'], path.join(base, 'there-out')).includes('async'), said);
+  const web = pkg('web', `
+    const fs = require('fs'), path = require('path'), http = require('http');
+    const s = http.createServer();
+    s.on('request', (req, res) => fs.readFile(path.join('www', req.url), (e, b) => res.end(b || '')));
+    module.exports = s;`);
+  finds(['--auto', web], 'web-out', ['path'], 60);
+  shown('web-out', ['path']);
+});
+
 test('the repro reaches a function exported next to a default one', { timeout: 100000 }, () => {
   const dir = pkg('beside', '');
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'beside', version: '1.0.0', type: 'module', main: 'index.js' }));
