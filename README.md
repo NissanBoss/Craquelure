@@ -1405,8 +1405,9 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   inside a regex or engine code, the worker is paused through the inspector
   before it is killed.
 - **Nothing it tests actually happens.** No commands, no writes, no
-  connections. The one exception is the check of a reproducer that starts a
-  server, which talks to itself on `127.0.0.1`.
+  connections. A function of `fs` this tool does not know is refused, so one that
+  a newer Node adds writes nothing either. The one exception is the check of a
+  reproducer that starts a server, which talks to itself on `127.0.0.1`.
 - **No dependencies and nothing to compile.** What the runtime already does
   (coverage, inspector, heap limits per worker) is not reimplemented; the one
   piece of borrowed code is the acorn parser, vendored with its license. Node 22
