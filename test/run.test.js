@@ -1796,6 +1796,23 @@ test('the repro reaches a function exported next to a default one', { timeout: 1
   shown('beside-out', ['stack']);
 });
 
+test('what a call gives back is called too: a function, an object, a promise of one, one handed to a callback, a chain', { timeout: 400000 }, () => {
+  const deep = "const deep = (s, i = 0) => (s[i] === '[' ? deep(s, i + 1) + 1 : 0); const text = (s) => { if (typeof s !== 'string') throw new TypeError('expected a string'); return s; };\n";
+  const ways = {
+    maker: ["module.exports = (o) => { if (!o || !o.root) throw new Error('root is required'); return (s) => deep(text(s)); };", /^default\({"root":".*"}\)\|/],
+    single: ['exports.create = () => ({ parse(s) { return deep(text(s)); } });', /^create\(\)\.parse\|/],
+    opener: ['exports.open = async (o) => ({ rows: 0, query(s) { return deep(text(s)); }, close() {} });', /^open\(\)\.query\|/],
+    caller: ['exports.connect = (cb) => setImmediate(() => cb(null, { query(s) { return deep(text(s)); } }));', /^connect\(cb\)\.query\|/],
+    links: ['exports.select = (what) => ({ from(t) { return { where(s) { return deep(text(s)); } }; } });', /^select\(\)\.from\("a"\)\.where\|/],
+    ready: ['class Parser { constructor() { this.n = 0; } parse(s) { this.n++; return deep(text(s)); } } module.exports = new Parser();', /^parse\|/],
+  };
+  for (const [name, [src, mode]] of Object.entries(ways)) {
+    finds(['--auto', pkg(`way-${name}`, deep + src)], `way-${name}-out`, ['stack'], 40);
+    assert.match(report.load(path.join(base, `way-${name}-out`)).find((f) => f.category === 'stack').mode, mode);
+    shown(`way-${name}-out`, ['stack']);
+  }
+});
+
 test('the repro reaches a function kept under a name with a dot', { timeout: 100000 }, () => {
   const dir = pkg('dotted', `exports.loaders = { '.js': (s) => eval('(' + s + ')') };`);
   finds(['--auto', dir], 'dotted-out', ['code'], 30);
