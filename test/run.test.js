@@ -1640,7 +1640,7 @@ test('a server the package starts by itself gets requests, and a careful one is 
   const [f] = read('served-out').filter((x) => x.category === 'path');
   assert.strictEqual(f.mode, '>listen|http');
   assert.strictEqual(f.reproduces, 'clean');
-  const safe = pkg('served-safe', SERVER("((p) => p === root || p.startsWith(root + path.sep) ? p : null)(path.join(root, path.normalize('/' + req.url.split('?')[0])))"));
+  const safe = pkg('served-safe', SERVER("((p) => p === root || p.startsWith(root + path.sep) ? p : null)(path.resolve(path.join(root, path.normalize('/' + req.url.split('?')[0]))))"));
   assert.deepStrictEqual(fuzz(['--auto', safe, '--time', '10'], path.join(base, 'served-safe-out')), [], said);
 });
 
@@ -1936,7 +1936,7 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => {
   const f = infos('tools-out').find((x) => x.category === 'exec');
   assert.strictEqual(f.mode, 'bin tools>git_log|json');
   assert.deepStrictEqual(f.script, { shows: 'yes' });
-  const safe = files('tools-safe', { ...meta, main: 'server.js' }, { 'server.js': server("if (/^[\\w/]+$/.test(branch)) cp.execFileSync('git', ['log', '-n', String(n), branch]);") + "\nprocess.stdin.on('end', () => setTimeout(() => process.exit(0), 250));" });
+  const safe = files('tools-safe', { ...meta, main: 'server.js' }, { 'server.js': server("if (/^[\\w/]+$/.test(branch)) cp.execFileSync('git', ['log', '-n', String(n), branch]);") + "\nprocess.stdin.on('end', () => setInterval(() => process.exit(0), 1));" });
   assert.deepStrictEqual(fuzz(['--auto', safe, '--time', '8', '--ci'], path.join(base, 'tools-safe-out')), [], said);
 });
 
