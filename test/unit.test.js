@@ -981,6 +981,18 @@ test('the scanner says what it could not read and goes on', { skip: process.plat
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('which of the calls that failed was handled', () => {
+  const faults = require('../lib/faults');
+  const { EventEmitter } = require('events');
+  assert.strictEqual(faults.outcome({ how: 'settled', errors: [], back: 0 }), null);
+  assert.strictEqual(faults.outcome({ how: 'called', errors: [], back: 2 }), 'twice');
+  assert.strictEqual(faults.outcome({ how: 'open', errors: [], back: 0 }), 'never');
+  assert.strictEqual(faults.outcome({ how: 'open', errors: [new Error('x')], back: 0 }), 'escapes');
+  assert.ok(faults.holds({ child: new EventEmitter() }) && !faults.holds({ child: 1 }) && !faults.holds(null));
+  const at = (name, line) => ({ name, stack: `Error\n    at f (a.js:${line}:1)` });
+  assert.deepStrictEqual(faults.worth([at('fs.stat', 1), at('fs.stat', 1), at('fs.stat', 2), at('fs.open', 2)], 3), [0, 2, 3]);
+});
+
 test('a call that ends late is told from one that never does', async () => {
   const { watch, never } = require('../lib/ending');
   const later = globalThis.setTimeout;

@@ -1706,7 +1706,53 @@ test('a promise, a callback and an answer that never come are findings, and a wa
   assert.deepStrictEqual(found.map((f) => f.signature).sort(), ['never (block)', 'never (load)'], said);
   for (const f of found) assert.strictEqual(f.script.shows, 'yes', JSON.stringify(f.script));
   assert.ok(found.every((f) => f.test));
+  const script = path.join(out, 'findings', found.find((f) => f.mode.startsWith('block')).id, 'test.mjs');
+  assert.ok(!passes('unended-pkg', src, script));
+  assert.ok(passes('unended-pkg', src.replace(/(ok\(s\.slice\(0, i \+ 1\)\); \})/, "$1\n      no(new Error('it is not closed'));"), script));
   const web = path.join(base, 'unanswered');
   finds(['--auto', pkg('unanswered-pkg', "module.exports = (req, res) => { if (req.method === 'POST') { let n = 0; req.on('data', (d) => { n += d.length; }).on('end', () => { if (n > 3) res.end('ok'); }); return; } res.end('ok'); };")], 'unanswered', ['never'], 30);
   assert.strictEqual(report.load(web).find((f) => f.category === 'never').script.shows, 'yes', said);
+});
+
+function passes(name, src, script) {
+  const dir = path.join(fs.mkdtempSync(path.join(base, 'fixed-')), 'node_modules', name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0', main: 'index.js' }));
+  fs.writeFileSync(path.join(dir, 'index.js'), src);
+  const at = path.join(dir, '..', '..', 'test.mjs');
+  fs.copyFileSync(script, at);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  return spawnSync(process.execPath, ['--test', at], { cwd: path.dirname(at), env, encoding: 'utf8', timeout: 60000 }).status === 0;
+}
+
+test('a file or a program that fails is a finding when nobody hears of it, and not when the caller is told', { timeout: 120000 }, () => {
+  const src = `
+    const fs = require('fs'), cp = require('child_process');
+    exports.sizeOf = (name, cb) => { fs.readFile(__filename, (e, d) => { cb(null, d.length + name.length); }); };
+    exports.keep = (text) => new Promise((ok, no) => { fs.writeFile(__dirname + '/kept.txt', text, (e) => { if (!e) ok(text.length); }); });
+    exports.list = (name, cb) => { fs.readdir(__dirname, (e, l) => { if (e) cb(e); cb(null, (l || []).length); }); };
+    exports.version = (name) => new Promise((ok) => { cp.spawn('tool', ['--version']).on('close', () => ok(name)); });
+    exports.streamed = (text) => new Promise((ok) => { fs.createWriteStream(__dirname + '/out.txt').end(text, () => ok(text.length)); });
+    exports.read = (name, cb) => { fs.readFile(__filename, (e, d) => { if (e) return cb(e); cb(null, d.length); }); };
+    exports.save = (text) => fs.promises.writeFile(__dirname + '/kept.txt', text).then(() => text.length);
+    exports.start = (name) => Promise.resolve({ child: cp.spawn('tool'), name });
+    exports.count = (name) => new Promise((ok, no) => { let n = 0; fs.createReadStream(__filename).on('data', (d) => { n += d.length; }).on('error', no).on('end', () => ok(n)); });
+    exports.retry = async (name) => { for (let i = 0; ; i++) { try { return (await fs.promises.readFile(__filename)).length; } catch (e) { if (i > 3) throw e; await new Promise((r) => setTimeout(r, 20)); } } };`;
+  const out = path.join(base, 'faulty');
+  fuzz(['--auto', pkg('faulty-pkg', src), '--time', '20'], out);
+  const all = report.load(out);
+  const found = all.filter((f) => f.category === 'fault');
+  assert.deepStrictEqual(found.map((f) => f.signature.replace(/ @ index\.js:\d+ < (exports\.)?/, ' in ')).sort(), [
+    'fault child_process.spawn in version: the error escapes the caller',
+    'fault fs.createWriteStream in streamed: the error escapes the caller',
+    'fault fs.readFile in sizeOf: the error escapes the caller',
+    'fault fs.readdir in list: the callback runs twice',
+    'fault fs.writeFile in keep: the call never ends',
+  ], said);
+  for (const f of found) assert.strictEqual(f.script.shows, 'yes', JSON.stringify(f.script));
+  assert.ok(!all.some((f) => f.signature === 'never (read)'), said);
+  const script = path.join(out, 'findings', found.find((f) => /keep/.test(f.signature)).id, 'test.mjs');
+  assert.ok(!passes('faulty-pkg', src, script));
+  assert.ok(passes('faulty-pkg', src.replace('if (!e) ok', 'if (e) no(e); else ok'), script));
 });

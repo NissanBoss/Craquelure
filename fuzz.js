@@ -17,6 +17,8 @@ const regexgen = require('./lib/regexgen');
 const { PAYLOADS } = require('./lib/payloads');
 const report = require('./lib/report');
 const changed = require('./lib/changed');
+const faults = require('./lib/faults');
+const { isProgram } = require('./lib/programs');
 
 if (!process.env.FUZZ_NO_RELAUNCH) {
   const cp = require('child_process');
@@ -289,6 +291,7 @@ const EXPECT = {
   law: 'Run repro-then.mjs too: the package keeps this rule for every other input.',
   changed: 'Run it with the old version installed too: the answer is different, and the code that gives it is what changed.',
   never: 'It ends without an answer: Node leaves with code 13 when a top-level await can never go on.',
+  fault: 'The first lines make one call fail, as a full disk, a folder without permission or a missing program would.',
   gadget: 'The first line is what a prototype pollution elsewhere would leave.',
 };
 
@@ -325,12 +328,18 @@ const WATCH = String.raw`{
   process.on('exit', undo);
 }`;
 
-function ends(body) {
-  const said = ["let ended = false;", "process.on('exit', () => { if (!ended) console.log('it never ended'); });", ''].join('\n');
-  const back = '() => { ended = true; }';
+function ends(body, back = '() => { ended = true; }') {
+  const said = ["let ended = false;", "process.on('exit', (code) => { if (!ended && code !== 1) console.log('it never ended'); });", ''].join('\n');
   if (body.includes("s.write(head")) return said + body.replace("(d) => process.stdout.write(d)", '(d) => { ended = true; process.stdout.write(d); }');
   if (/\(\) => \{\}/.test(body)) return said + body.replace(/\(\) => \{\}/, back);
   return `${said}${body.replace(/console\.log\('result:', (?:await )?([^]*)\);\s*$/, "console.log('result:', await ($1));\n")}ended = true;\n`;
+}
+
+function broken(fault, body) {
+  const lines = ends(body, "() => { if (ended) console.log('it called back twice'); ended = true; }").replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);').trimEnd().split('\n');
+  const at = lines.findIndex((l) => l.startsWith('const bytes = '));
+  if (at < 0) throw new Error('no call to wrap');
+  return [faults.breaks(fault), ...lines.slice(0, at), 'try {', '  arm();', ...lines.slice(at).map((l) => `  ${l}`), '} catch (e) {', '  ended = true;', "  console.log('the caller is told:', e && e.message);", '}', ''].join('\n');
 }
 
 function reproScript(f, body) {
@@ -342,6 +351,7 @@ function reproScript(f, body) {
   ].filter((l) => l !== null);
   if (f.gadget) head.push(`Object.prototype[${JSON.stringify(f.gadget.name)}] = ${JSON.stringify(f.gadget.value)};`, '');
   if (f.gadget) return head.join('\n') + body.replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);');
+  if (f.fault) return head.join('\n') + broken(f.fault, body);
   if (f.cat === 'never') return head.join('\n') + ends(body);
   if (f.cat === 'env') return head.join('\n') + "process.env.FZSECRET = 'this-should-stay-in-the-environment';\n" + body;
   if (f.cat === 'leftover' && f.first) {
@@ -765,6 +775,7 @@ class Session {
       packages: this.paths.length ? this.paths.map((x) => `${x.name}@${x.version}`) : undefined,
       foundAt: new Date().toISOString(), afterExecs: this.execs, seed: this.o.seed, target: path.basename(this.o.target),
       gadget: f.gadget ? { name: f.gadget.name, value: f.gadget.value } : undefined,
+      fault: f.fault,
     };
     info.reported = report.already(this.reported, info);
     if (!info.reported && !this.findings.has(f.key)) this.fresh = (this.fresh || 0) + 1;
@@ -1059,6 +1070,31 @@ class Session {
     runner.nextGadget = Date.now() + 5 * (Date.now() - t0);
   }
 
+  async fault(runner) {
+    const t0 = Date.now();
+    const items = [...this.corpus.byMode].filter(([m]) => !isProgram(m) && !/\|(told|seq|life)$/.test(m)).flatMap(([, list]) => list.filter((e) => e.ms <= 20 && !e.struck).slice(0, 2)).slice(0, 12);
+    if (!items.length) { runner.nextFault = t0 + 10000; return; }
+    for (const e of items) e.struck = true;
+    const r = await runner.faults(items);
+    if (r.none) { runner.nextFault = Infinity; return; }
+    this.execs += r.runs || 0;
+    if (r.tried) for (const e of items.slice(r.tried)) e.struck = false;
+    for (const x of r.found || []) {
+      const key = `fault|${x.sig}`;
+      if (this.findings.has(key) || this.inflight.has(key) || this.o.ignore.some((re) => re.test(x.sig))) continue;
+      this.inflight.add(key);
+      try {
+        await runner.restart();
+        const only = { name: x.name, nth: x.nth };
+        const again = async (bytes) => ((await runner.faults([{ bytes, mode: x.mode }], only)).found || []).some((y) => y.sig === x.sig);
+        if (!await again(x.bytes)) { this.flaky++; continue; }
+        const min = await minimize(x.bytes, again, 60, { ms: 4000 });
+        this.save({ key, cat: 'fault', sig: x.sig, msg: x.msg, stack: x.stack, mode: x.mode, input: x.bytes, min, repro: 'clean', fault: only });
+      } finally { this.inflight.delete(key); }
+    }
+    runner.nextFault = Date.now() + Math.max(500, 5 * (Date.now() - t0));
+  }
+
   async chains(runner) {
     const read = (id) => { try { return JSON.parse(fs.readFileSync(path.join(this.o.out, 'findings', id, 'info.json'), 'utf8')); } catch (e) { return null; } };
     const all = [...this.findings.values()];
@@ -1196,6 +1232,7 @@ class Session {
       if (o.auto && Date.now() >= runner.nextFresh) await this.renew(runner);
       if (this.toCompare.length && this.queue.length < 2048) await this.replaceOperands(runner);
       if (this.toFollow.length && this.queue.length < 2048 && Date.now() >= (runner.nextFollow || 0)) await this.follow(runner);
+      if (o.auto && Date.now() >= (runner.nextFault || 0)) await this.fault(runner);
       if (o.deepLen && Date.now() >= (runner.nextPump || 0)) await this.pump(runner);
       if (o.instrument && Date.now() >= (runner.nextLeak || 0)) await this.leak(runner);
       if (o.auto && this.options.length && Date.now() >= (runner.nextGadget || 0)) await this.gadget(runner);
@@ -1466,6 +1503,10 @@ class Session {
       const r = await runner.gadgets([{ bytes: inputs[0], mode: f.mode }], [name]);
       return r.found && r.found.length ? `still reaches ${r.found[0].sink}` : null;
     }
+    if (f.category === 'fault') {
+      const r = await runner.faults([{ bytes: inputs[0], mode: f.mode }], f.fault);
+      return r.found && r.found.length ? (r.found[0].sig === f.signature ? 'same place' : `now at ${r.found[0].sig}`) : null;
+    }
     for (const bytes of inputs) {
       const r = await this.exec(runner, { bytes, mode: f.mode }, { timeout: this.o.timeout * 2 });
       if (r.cat === f.category) return r.sig === f.signature ? 'same place' : `now at ${r.sig}`;
@@ -1474,7 +1515,7 @@ class Session {
   }
 
   async around(runner, f, inputs) {
-    if (['complexity', 'growth', 'leak', 'oom', 'gadget'].includes(f.category)) return null;
+    if (['complexity', 'growth', 'leak', 'oom', 'gadget', 'fault'].includes(f.category)) return null;
     const e = { bytes: inputs[0], mode: f.mode };
     for (let i = 0; i < 60; i++) {
       const items = Array.from({ length: 64 }, () => this.mut.mutate(i % 2 ? e : { bytes: inputs[1], mode: f.mode }, this.corpus));
