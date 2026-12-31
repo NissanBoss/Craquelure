@@ -1032,6 +1032,32 @@ test('which of the calls that failed was handled', () => {
   assert.deepStrictEqual(faults.worth([at('fs.stat', 1), at('fs.stat', 1), at('fs.stat', 2), at('fs.open', 2)], 3), [0, 2, 3]);
 });
 
+test('an answer that changes when another one comes last, and a write that fails without a word', () => {
+  const faults = require('../lib/faults');
+  const told = (...a) => ({ told: a, calls: [{ name: 'fs.writeFile' }] });
+  const gave = (v) => ({ promised: true, gave: v, calls: [{ name: 'fs.writeFile' }] });
+  assert.strictEqual(faults.moved(told(null, [1, 2]), told(null, [1, 2])), null);
+  assert.strictEqual(faults.moved(told(null, [1, 2]), told(null, [2, 1])), 'order');
+  assert.strictEqual(faults.moved(gave([1, 2]), gave([2, 2])), 'other');
+  assert.strictEqual(faults.moved(gave(1), { ...gave(), refused: { e: new Error('x') } }), 'other');
+  assert.ok(faults.unheard(gave(3), gave(3), 0, 'saveNote'));
+  assert.ok(faults.unheard(told(null), told(undefined), 0, 'store') === false);
+  assert.ok(faults.unheard(told(null), told(null), 0, 'notes.store'));
+  assert.ok(!faults.unheard(gave(3), gave(3), 0, 'compile'));
+  assert.ok(!faults.unheard(gave(3), gave(4), 0, 'saveNote'));
+  assert.ok(!faults.unheard(told(new Error('x')), told(new Error('x')), 0, 'saveNote'));
+  assert.ok(!faults.unheard(gave(3), { ...gave(3), calls: [{ name: 'fs.writeFile' }, { name: 'fs.appendFile' }] }, 0, 'saveNote'));
+});
+
+test('a callback handed in another place is not one that is forgotten', async () => {
+  const { never } = require('../lib/ending');
+  const { K } = require('../lib/probe');
+  const run = (b) => { const calls = K.calls = []; K.back = b[0]; if (b[1]) setImmediate(() => calls.push(null)); };
+  const good = async (seat) => (await never(run, Buffer.from([2, 0]), [1, 2, 3].map((x) => Buffer.from([seat, x])), 1000, () => {})).good;
+  assert.strictEqual(await good(2), 3);
+  assert.strictEqual(await good(3), 0);
+});
+
 test('a call that ends late is told from one that never does', async () => {
   const { watch, never } = require('../lib/ending');
   const later = globalThis.setTimeout;

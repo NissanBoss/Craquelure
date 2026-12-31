@@ -1758,6 +1758,49 @@ test('a file or a program that fails is a finding when nobody hears of it, and n
   assert.ok(passes('faulty-pkg', src.replace('if (!e) ok', 'if (e) no(e); else ok'), script));
 });
 
+test('an answer that depends on which file is read first is a finding, and so is a save that fails and says it went well', { timeout: 120000 }, () => {
+  const src = `
+    const fs = require('fs'), path = require('path');
+    const both = [__filename, path.join(__dirname, 'package.json')], note = path.join(__dirname, 'note.txt');
+    exports.sizes = (name, cb) => { const out = []; for (const f of both) fs.readFile(f, (e, d) => { if (e) return cb(e); out.push(d.length); if (out.length === 2) cb(null, out); }); };
+    exports.newest = async (name) => { const seen = {}; await Promise.all(both.map(async (f) => { await fs.promises.stat(f); seen.last = path.basename(f); })); return seen; };
+    exports.inPlace = async (name) => (await Promise.all(both.map((f) => fs.promises.stat(f)))).map((s) => s.size);
+    exports.inTurn = async (name) => { const out = []; for (const f of both) out.push((await fs.promises.stat(f)).size); return out; };
+    exports.saveNote = (text) => new Promise((ok) => { fs.writeFile(note, text, () => ok(text.length)); });
+    exports.storeNote = (text, cb) => { fs.writeFile(note, text, () => cb(null, true)); };
+    exports.saveSure = (text) => fs.promises.writeFile(note, text).then(() => text.length);
+    exports.saveAsk = (text) => new Promise((ok) => { fs.writeFile(note, text, (e) => ok({ saved: !e })); });`;
+  const out = path.join(base, 'ordered');
+  fuzz(['--auto', pkg('ordered-pkg', src), '--time', '25'], out);
+  const found = report.load(out).filter((f) => f.category === 'fault' || f.category === 'timing');
+  assert.deepStrictEqual(found.map((f) => f.signature.replace(/ @ index\.js:\d+ < (exports\.)?/, ' in ')).sort(), [
+    'fault fs.writeFile in saveNote: the caller hears that it went well',
+    'fault fs.writeFile in storeNote: the caller hears that it went well',
+    'timing fs.promises.stat in newest: the answer is another',
+    'timing fs.readFile in sizes: its items come in another order',
+  ], said);
+  for (const f of found) assert.strictEqual(f.script.shows, 'yes', JSON.stringify(f.script));
+  const at = (name) => path.join(out, 'findings', found.find((f) => f.signature.includes(name)).id, 'test.mjs');
+  assert.ok(!passes('ordered-pkg', src, at('sizes')));
+  assert.ok(passes('ordered-pkg', src.replace('for (const f of both) fs', 'both.forEach((f, i) => fs').replace('out.push(d.length); if (out.length === 2) cb(null, out); });', 'out[i] = d.length; if (out[0] && out[1]) cb(null, out); }));'), at('sizes')));
+  assert.ok(!passes('ordered-pkg', src, at('saveNote')));
+  assert.ok(passes('ordered-pkg', src.replace('new Promise((ok) => { fs.writeFile(note, text, () => ok(', 'new Promise((ok, no) => { fs.writeFile(note, text, (e) => e ? no(e) : ok('), at('saveNote')));
+});
+
+test('one function can be fuzzed alone, and a name or a folder that is not there is said so', { timeout: 60000 }, () => {
+  const dir = pkg('alone-pkg', "exports.read = (s) => { if (s[0] === 'x') throw new TypeError(String(s)); return s.length; }; exports.other = (s) => s.split(',').length;");
+  const run1 = (...a) => { const r = spawnSync(process.execPath, [FUZZ, ...a, '--time', '3', '-o', path.join(base, 'alone')], { env: { ...process.env, FUZZ_NO_RELAUNCH: '1' }, encoding: 'utf8', timeout: 60000 }); return { code: r.status, text: r.stdout + r.stderr }; };
+  const alone = /^modes +(.*)$/m.exec(run1('--auto', dir, '--mode', 'read').text)[1].split(', ');
+  assert.ok(alone.length > 0 && alone.every((m) => m.startsWith('read|')), alone.join());
+  assert.match(run1('--auto', dir, '--mode', 'other|str').text, /^modes +other\|str$/m);
+  const odd = run1('--auto', dir, '--mode', 'nope');
+  assert.deepStrictEqual([odd.code, odd.text.trim()], [1, 'there is no mode nope; these are: read, other']);
+  assert.match(run1(path.join(__dirname, '../targets/example.js'), '--mode', 'nope').text, /^there is no mode nope; these are: /);
+  const lost = run1('--auto', dir, '--corpus', path.join(base, 'not-here'));
+  assert.strictEqual(lost.code, 2);
+  assert.match(lost.text, /^--corpus .*not-here: there is no such directory$/m);
+});
+
 test('what no input got to is said, with the door that shuts it', { timeout: 60000 }, () => {
   const out = path.join(base, 'shut');
   fuzz(['--auto', pkg('shut-pkg', `

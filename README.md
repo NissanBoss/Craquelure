@@ -357,7 +357,8 @@ change nobody ran is not an audited change.
 | `counter`   | a negative `length` or `size`, or one that is not a number |
 | `twice`     | the callback is called with an error and then again |
 | `never`     | a promise that never settles, a callback that never comes or a request nobody answers, with nothing left running that could do it, while other inputs do end |
-| `fault`     | one file or program it asks for fails, and the error escapes the caller, the call never ends or the callback runs twice: weak |
+| `fault`     | one file or program it asks for fails, and the error escapes the caller, the call never ends or the callback runs twice, or a save fails and the caller hears that it went well: weak |
+| `timing`    | the answer changes, never comes or comes twice when one file or program answers after the others: weak |
 | `random`    | a token or id that depends only on `Math.random` |
 | `iv`        | encrypts different inputs with the same IV |
 | `tmp`       | writes to a fixed name in the temp folder |
@@ -505,12 +506,32 @@ once for each, making that one fail as it would outside: a folder without
 permission, a full disk, a program that is not installed. The caller has to hear
 of it once. If the error escapes to the process, the call never ends or the
 callback runs twice, it is a `fault`, and its `repro.mjs` makes the same call
-fail with a few lines anyone can read, against the real package.
+fail with a few lines anyone can read, against the real package. So is a
+`saveNote()` that answers just as it does when all goes well after a write that
+failed: whoever called it believes the note is there. That one asks for more
+before it speaks: the name has to promise that something is kept, and nothing
+else may have been written afterwards, which would be a second try.
 [FIFUZZ](https://www-users.cse.umn.edu/~kjlu/papers/fifuzz.pdf) and
 [FuzzERR](https://machiry.github.io/files/fuzzerr.pdf) do this to C programs
 and libraries, where the failure is a value the caller forgets to check; here it
 is an error with nobody listening. A synchronous call that fails throws, and
 that is already an answer, so those are left alone.
+
+**When one answer comes last.** A function that reads two files at once works on
+the laptop because the disk answers in the usual order, and one day it does not:
+the sizes go to the wrong names, or `done` is called before the slow one is in.
+For inputs with two or more answers pending at the same time, the worker gives
+them in the order they were asked for, then runs the input again holding back one
+of them each time, so that it comes after the rest. If the result is another, the
+call never ends or an error escapes, it is a `timing` finding. Before that, the
+same order has to give the same result twice, and once more with every answer
+equally late, so a function that measures time or gives up after a while is not
+taken for one that depends on the order. The `repro.mjs` prints both answers.
+[Node.fz](https://www3.cs.stonybrook.edu/~dongyoon/papers/EUROSYS-17-NodeFz.pdf)
+shuffles the events of a whole program with a patched Node, and
+[NodeRacer](https://users-cs.au.dk/~amoeller/papers/noderacer/paper.pdf) works out
+from a run which ones can swap; both start from a test that already makes the calls. Here
+the fuzzer makes them, with plain Node, and says which answer it was.
 
 **The script itself.** Repeating the input in a worker proves the bug, not the
 `repro.mjs` a maintainer will run. So at the end of a session each new
@@ -601,7 +622,8 @@ reached 88 of 112 blocks (78%) and 9 of 11 named functions
 ```
 
 It is the list to read before writing a target or adding a seed: one input that
-gets through a door, given with `--corpus`, opens it for the fuzzer too. The
+gets through a door, given with `--corpus`, opens it for the fuzzer too, and
+`--mode read` spends the whole session on that function. The
 idea is from [Fuzz Introspector](https://github.com/ossf/fuzz-introspector), which
 does it for C and C++ projects with the call graph.
 
@@ -1187,7 +1209,8 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   nothing. The reader decides that.
 - **Entries nobody names.** Files that neither the main entry nor `exports`
   reach are counted at the start, not tried. Declarations are read for the main
-  entry only, and subpaths compete for a limited number of modes.
+  entry only, and subpaths compete for a limited number of modes; `--mode` gives
+  one that was left out the session for itself.
 - **Commands and servers that need something first.** A server that asks for a
   key, an argument or a login before it answers is reported as closed, with what
   it said; environment variables you set are passed on. Only tools are called,
@@ -1297,8 +1320,14 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   each with one error, the most likely one, and only with `--auto`. A package
   that handles `ENOENT` but not `EACCES` shows up; one that only breaks when two
   fail together does not. The network is always cut off, so its failures are part
-  of every run, and an error swallowed in silence is not reported: often that is
-  the intention. Synchronous calls, commands and long sequences are not tried.
+  of every run. An error swallowed in silence is only reported when a save says it
+  went well: a cache that cannot be written is often left at that on purpose.
+  Synchronous calls, commands and long sequences are not tried.
+- **Answers change places one at a time.** `timing` holds back files and programs,
+  not timers, streams or the network, and one answer in each run, so a bug that
+  needs two of them to swap at once stays hidden. A list that comes in the order
+  the answers came is reported as such, and for a folder walker that may be
+  what its documentation says.
 - **A door is not a bug.** What was not reached counts the blocks of the files that
   were instrumented; what nothing loaded is listed apart, in what was not tried.
   Code that ran is not code that was tested well.
