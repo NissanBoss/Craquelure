@@ -789,13 +789,14 @@ class Session {
         const tall = taller(min);
         if (tall.length > min.length && same(await this.exec(runner, { bytes: tall, mode: it.mode }, { timeout }))) min = tall;
       }
-      if (hang && min.length !== it.bytes.length && (await this.exec(runner, { bytes: min, mode: it.mode }, { inspect: !c.alone })).cat !== 'hang') min = it.bytes;
+      const cut = hang && min.length !== it.bytes.length ? await this.exec(runner, { bytes: min, mode: it.mode }, { inspect: !c.alone }) : null;
+      if (cut && cut.cat !== 'hang') min = it.bytes;
       if (['pollution', 'static', 'global'].includes(r.cat) && min.length !== it.bytes.length) {
         await runner.restart();
         if (!same(await this.exec(runner, { bytes: min, mode: it.mode }, { timeout }))) min = it.bytes;
       }
 
-      let msg = r.msg, stack = r.stack, also = r.also, first = r.first;
+      let msg = cut && cut.cat === 'hang' && cut.sig === r.sig ? cut.msg : r.msg, stack = r.stack, also = r.also, first = r.first;
       if (clean && !costly) {
         const d = await this.exec(runner, { bytes: min, mode: it.mode }, { detail: true, timeout });
         if (same(d)) { msg = d.msg || msg; stack = d.stack || stack; also = d.also || also; first = d.first || first; }

@@ -670,7 +670,10 @@ test('a loop that counts to a number the input sets says where the number is', {
       return sum;
     };`);
   const out = path.join(base, 'counted-out');
-  finds(['--auto', dir], 'counted-out', ['hang']);
+  const corpus = path.join(base, 'counted-in');
+  fs.mkdirSync(corpus);
+  fs.writeFileSync(path.join(corpus, 'long'), 'BOX1BOX1BOX1');
+  finds(['--auto', dir, '--corpus', corpus], 'counted-out', ['hang']);
   const id = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('hang-'));
   const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8'));
   assert.match(info.message, /^a loop that counts to \d+, a uint32 big-endian the input sets at byte (0 or )?4$/, said);
