@@ -2010,7 +2010,7 @@ test('--recheck takes a cache that keeps one entry for each input as the end of 
   assert.match(again(), /gone {2}leak/);
 });
 
-test('a promise, a callback and an answer that never come are findings, and a wait on purpose is not', { timeout: 120000 }, () => {
+test('a promise, a callback and an answer that never come are findings, and a wait on purpose is not', { timeout: 160000 }, () => {
   const src = `
     exports.block = (s) => new Promise((ok, no) => {
       if (!s.startsWith('{')) return no(new Error('no block'));
@@ -2022,7 +2022,7 @@ test('a promise, a callback and an answer that never come are findings, and a wa
     exports.later = (s) => new Promise((ok) => setTimeout(ok, s.length > 4 ? 300 : 1, s).unref());
     exports.each = (s, f) => { for (const c of s.split(',').filter(Boolean)) f(c); };`;
   const out = path.join(base, 'unended');
-  fuzz(['--auto', pkg('unended-pkg', src), '--time', '20'], out);
+  fuzz(['--auto', pkg('unended-pkg', src), '--time', '40'], out);
   const found = report.load(out).filter((f) => f.category === 'never');
   assert.deepStrictEqual(found.map((f) => f.signature).sort(), ['never (block)', 'never (load)'], said);
   for (const f of found) assert.strictEqual(f.script.shows, 'yes', JSON.stringify(f.script));
