@@ -1770,3 +1770,8 @@ test('what no input got to is said, with the door that shuts it', { timeout: 600
   assert.ok(r.ran > 3 && r.ran < r.blocks && r.called === 2 && r.functions === 3, JSON.stringify(r));
   assert.match(said, /shut {2}index\.js:3 {2}`inside` is never called \(4 blocks\)/);
 });
+
+test('an answer that comes late now and then is not another answer', { timeout: 60000 }, () => {
+  const src = `let n = 0; exports.weigh = (s) => new Promise((ok) => { setTimeout(ok, n++ % 2 ? 160 : 1, String(s).length); });`;
+  assert.deepStrictEqual(fuzz(['--auto', pkg('late-pkg', src), '--time', '8'], path.join(base, 'late')), [], said);
+});

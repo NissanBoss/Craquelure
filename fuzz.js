@@ -723,9 +723,9 @@ class Session {
         if (same(d)) { msg = d.msg || msg; stack = d.stack || stack; also = d.also || also; first = d.first || first; }
       }
       if (it.note) msg = msg ? `${msg}; ${it.note}` : it.note;
-      let why = null, parts = null;
-      if (clean && !costly && this.o.instrument) { try { ({ why, parts } = await runner.cause({ bytes: min, mode: it.mode }, r.cat, r.sig)); } catch (e) {} }
-      this.save({ key, cat: r.cat, sig: r.sig, msg, stack, ms: r.ms, mode: it.mode, input: it.bytes, min, repro, also, why, parts, first });
+      let why = null, needs = null;
+      if (clean && !costly && this.o.instrument) { try { ({ why, needs } = await runner.cause({ bytes: min, mode: it.mode }, r.cat, r.sig)); } catch (e) {} }
+      this.save({ key, cat: r.cat, sig: r.sig, msg, stack, ms: r.ms, mode: it.mode, input: it.bytes, min, repro, also, why, needs, first });
     } finally {
       this.inflight.delete(key0);
       if (loop) this.inflight.delete('loop|' + loop);
@@ -769,7 +769,7 @@ class Session {
       category: f.cat, signature: f.sig, reproduces: f.repro, mode: f.mode, undocumented: this.undocumented(f.mode) || undefined,
       called: this.called(f.mode),
       length: f.input.length, minLength: f.min.length, ms: f.ms !== undefined ? Math.round(f.ms) : undefined,
-      message: this.tidy(f.msg), stack: report.frames(this.tidy(f.stack)) || undefined, source: report.original(f.stack) || undefined, cause: f.why && f.why.length ? f.why : undefined, matters: f.parts || undefined, hex: hex(f.min),
+      message: this.tidy(f.msg), stack: report.frames(this.tidy(f.stack)) || undefined, source: report.original(f.stack) || undefined, cause: f.why && f.why.length ? f.why : undefined, matters: f.needs || undefined, hex: hex(f.min),
       pump: f.pump ? { head: hex(f.pump.head), unit: hex(f.pump.unit), n: f.pump.n, tail: hex(f.pump.tail) } : undefined,
       stubs: this.stubs && this.stubs.length ? this.stubs : undefined,
       packages: this.paths.length ? this.paths.map((x) => `${x.name}@${x.version}`) : undefined,
