@@ -980,3 +980,19 @@ test('the scanner says what it could not read and goes on', { skip: process.plat
     assert.match(r.skipped.join(), /dead\.js: ENOENT/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('a call that ends late is told from one that never does', async () => {
+  const { watch, never } = require('../lib/ending');
+  const later = globalThis.setTimeout;
+  const how = async (f) => (await watch(f, Buffer.from('ab'), 1000, () => {})).how;
+  assert.strictEqual(await how(() => new Promise(() => {})), 'open');
+  assert.strictEqual(await how(() => new Promise((ok) => { later(ok, 250).unref(); })), 'settled');
+  assert.strictEqual(await how(() => new Promise((ok) => { fs.stat('.', ok); })), 'settled');
+  assert.strictEqual(await how(() => new Promise(() => { const t = setInterval(() => {}, 20); later(() => clearInterval(t), 1200); })), 'busy');
+  assert.strictEqual(await how(() => 1), 'returned');
+  const others = ['a', 'b', 'c'].map((s) => Buffer.from(s));
+  const waits = await never(() => new Promise(() => {}), Buffer.from('ab'), others, 1000, () => {});
+  assert.strictEqual(waits.good, 0);
+  const forgets = await never((b) => new Promise((ok) => { if (b.length < 2) ok(); }), Buffer.from('ab'), others, 1000, () => {});
+  assert.deepStrictEqual(forgets, { promised: true, good: 3 });
+});

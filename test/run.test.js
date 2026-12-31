@@ -1688,3 +1688,25 @@ test('--recheck takes a cache that keeps one entry for each input as the end of 
   fs.writeFileSync(path.join(dir, 'index.js'), src(false));
   assert.match(again(), /gone {2}leak/);
 });
+
+test('a promise, a callback and an answer that never come are findings, and a wait on purpose is not', { timeout: 120000 }, () => {
+  const src = `
+    exports.block = (s) => new Promise((ok, no) => {
+      if (!s.startsWith('{')) return no(new Error('no block'));
+      let depth = 0;
+      for (let i = 0; i < s.length; i++) { if (s[i] === '{') depth++; if (s[i] === '}' && !--depth) return ok(s.slice(0, i + 1)); }
+    });
+    exports.load = function (text, cb) { setTimeout(() => { if (text.length <= 40) cb(null, text.length); }, 1); };
+    exports.wait = (s) => new Promise(() => {});
+    exports.later = (s) => new Promise((ok) => setTimeout(ok, s.length > 4 ? 300 : 1, s).unref());
+    exports.each = (s, f) => { for (const c of s.split(',').filter(Boolean)) f(c); };`;
+  const out = path.join(base, 'unended');
+  fuzz(['--auto', pkg('unended-pkg', src), '--time', '20'], out);
+  const found = report.load(out).filter((f) => f.category === 'never');
+  assert.deepStrictEqual(found.map((f) => f.signature).sort(), ['never (block)', 'never (load)'], said);
+  for (const f of found) assert.strictEqual(f.script.shows, 'yes', JSON.stringify(f.script));
+  assert.ok(found.every((f) => f.test));
+  const web = path.join(base, 'unanswered');
+  finds(['--auto', pkg('unanswered-pkg', "module.exports = (req, res) => { if (req.method === 'POST') { let n = 0; req.on('data', (d) => { n += d.length; }).on('end', () => { if (n > 3) res.end('ok'); }); return; } res.end('ok'); };")], 'unanswered', ['never'], 30);
+  assert.strictEqual(report.load(web).find((f) => f.category === 'never').script.shows, 'yes', said);
+});

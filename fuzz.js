@@ -288,6 +288,7 @@ const EXPECT = {
   guard: 'Pass the input and the result through new URL() or path.join: they read what the check let through.',
   law: 'Run repro-then.mjs too: the package keeps this rule for every other input.',
   changed: 'Run it with the old version installed too: the answer is different, and the code that gives it is what changed.',
+  never: 'It ends without an answer: Node leaves with code 13 when a top-level await can never go on.',
   gadget: 'The first line is what a prototype pollution elsewhere would leave.',
 };
 
@@ -324,6 +325,14 @@ const WATCH = String.raw`{
   process.on('exit', undo);
 }`;
 
+function ends(body) {
+  const said = ["let ended = false;", "process.on('exit', () => { if (!ended) console.log('it never ended'); });", ''].join('\n');
+  const back = '() => { ended = true; }';
+  if (body.includes("s.write(head")) return said + body.replace("(d) => process.stdout.write(d)", '(d) => { ended = true; process.stdout.write(d); }');
+  if (/\(\) => \{\}/.test(body)) return said + body.replace(/\(\) => \{\}/, back);
+  return `${said}${body.replace(/console\.log\('result:', (?:await )?([^]*)\);\s*$/, "console.log('result:', await ($1));\n")}ended = true;\n`;
+}
+
 function reproScript(f, body) {
   const head = [
     `// ${f.cat}: ${oneLine(f.sig)}`,
@@ -333,6 +342,7 @@ function reproScript(f, body) {
   ].filter((l) => l !== null);
   if (f.gadget) head.push(`Object.prototype[${JSON.stringify(f.gadget.name)}] = ${JSON.stringify(f.gadget.value)};`, '');
   if (f.gadget) return head.join('\n') + body.replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);');
+  if (f.cat === 'never') return head.join('\n') + ends(body);
   if (f.cat === 'env') return head.join('\n') + "process.env.FZSECRET = 'this-should-stay-in-the-environment';\n" + body;
   if (f.cat === 'leftover' && f.first) {
     const lines = body.split('\n');
@@ -417,7 +427,10 @@ class Session {
       this.changes = info.changed;
       for (const b of info.changed.blocks) if (b.key && !this.aimed.has(b.key)) this.aimed.set(b.key, { ...b, at: null });
     }
-    if (this.o.auto) for (const r of this.runners) r.opts.autoModes = this.o.autoModes || info.modes;
+    if (this.o.auto) {
+      const kin = info.modes.flatMap((m) => info.seeds.filter((x) => x.mode === m).slice(0, 10));
+      for (const r of this.runners) Object.assign(r.opts, { autoModes: this.o.autoModes || info.modes, kin });
+    }
     await Promise.all(this.runners.map((r) => r.ensure()));
     if (info.modes && info.modes.length) this.modes = info.modes;
     let off = [];
