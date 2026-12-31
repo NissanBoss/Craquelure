@@ -833,6 +833,20 @@ test('nothing a package asks of fs is written, whatever functions this Node has'
   assert.match(r.stderr, /^wrote: nothing$/m, r.stderr);
 });
 
+test('no two workers write down what they run in the same file', () => {
+  const threads = require('worker_threads');
+  const { Worker } = threads, at = require.resolve('../lib/runner'), was = require.cache[at], given = [];
+  threads.Worker = class extends require('events') { constructor(file, o) { super(); given.push(o.workerData.journal); setImmediate(() => this.emit('message', { ready: true })); } };
+  delete require.cache[at];
+  try {
+    const { Runner } = require('../lib/runner');
+    const r = new Runner({ maxLen: 64, mem: 128, journal: 'run' }, null, () => true);
+    r.make();
+    r.make();
+  } finally { threads.Worker = Worker; if (was) require.cache[at] = was; else delete require.cache[at]; }
+  assert.strictEqual(new Set(given).size, 2, String(given));
+});
+
 test('the source writes nowhere but the output folder, and opens no socket', () => {
   const { parse, walk } = require('../lib/instrument');
   const WRITES = /^(writeFile|appendFile|mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|symlink|link|truncate|ftruncate|chmod|chown|utimes|open|createWriteStream)(Sync)?$/;
@@ -846,6 +860,7 @@ test('the source writes nowhere but the output folder, and opens no socket', () 
     'lib/deps.js': ["path.join(out, 'report.md')", "path.join(out, 'report.sarif')", 'out'],
     'lib/files.js': ['dir', 'file', 'old'],
     'lib/report.js': ['file', "path.join(dir, 'report.sarif')"],
+    'lib/runner.js': ['journal'],
     'lib/worker.js': ['opt.journal'],
   };
   const parts = {

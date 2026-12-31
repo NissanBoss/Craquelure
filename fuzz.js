@@ -706,7 +706,12 @@ class Session {
       if (again.cat === 'hang') return { r: /^hang \(/.test(r.sig) ? again : r, repro: 'clean', alone };
       if (fell(again)) return { r: again, repro: 'clean', alone };
       if (again.ms > o.slow && again.cat !== 'known') {
-        return { r: { ...again, cat: 'slow', sig: `slow (${it.mode})`, msg: `${again.ms.toFixed(0)} ms (the first run hung past ${o.timeout} ms)` }, repro: 'clean' };
+        await runner.restart();
+        const more = await this.exec(runner, it, { timeout: o.timeout * 3 });
+        if (fell(more)) return { r: more, repro: 'clean', alone: false };
+        if (!(more.ms > o.slow)) return null;
+        const ms = Math.min(again.ms, more.ms);
+        return { r: { ...again, cat: 'slow', sig: `slow (${it.mode})`, ms, msg: `${ms.toFixed(0)} ms (the first run hung past ${o.timeout} ms)` }, repro: 'clean' };
       }
       return null;
     }
@@ -1346,7 +1351,7 @@ class Session {
     const out = [];
     const oom = process.env.FUZZ_DEATH !== 'node';
     let kept = false;
-    for (const name of fs.readdirSync(this.o.out).filter((x) => /^\.running-\d+$/.test(x))) {
+    for (const name of fs.readdirSync(this.o.out).filter((x) => /^\.running-[\d-]+$/.test(x))) {
       const file = path.join(this.o.out, name);
       let buf = null;
       try { buf = fs.readFileSync(file); } catch (e) {}

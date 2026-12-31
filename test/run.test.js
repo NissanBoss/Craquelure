@@ -1799,13 +1799,13 @@ test('a file said to be there that cannot be opened is not a finding, and a serv
       fs.stat(file, (e, s) => (e || !s.isFile() ? res.end() : fs.createReadStream(file).pipe(res)));
     }).listen(8888);`);
   assert.ok(!fuzz(['--auto', dir, '--time', '15'], path.join(base, 'there-out')).includes('async'), said);
-  const web = pkg('web', `
+  const web = pkg('web-ready', `
     const fs = require('fs'), path = require('path'), http = require('http');
     const s = http.createServer();
     s.on('request', (req, res) => fs.readFile(path.join('www', req.url), (e, b) => res.end(b || '')));
     module.exports = s;`);
-  finds(['--auto', web], 'web-out', ['path'], 60);
-  shown('web-out', ['path']);
+  finds(['--auto', web], 'web-ready-out', ['path'], 60);
+  shown('web-ready-out', ['path']);
 });
 
 test('the repro reaches a function exported next to a default one', { timeout: 100000 }, () => {
@@ -2137,6 +2137,21 @@ test('what no input got to is said, with the door that shuts it', { timeout: 600
 test('an answer that comes late now and then is not another answer', { timeout: 60000 }, () => {
   const src = `let n = 0; exports.weigh = (s) => new Promise((ok) => { setTimeout(ok, n++ % 2 ? 160 : 1, String(s).length); });`;
   assert.deepStrictEqual(fuzz(['--auto', pkg('late-pkg', src), '--time', '8'], path.join(base, 'late')), [], said);
+});
+
+test('a machine that stalls twice does not make an input slow', { timeout: 100000 }, () => {
+  const dir = pkg('stalls', `
+    const { threadId } = require('worker_threads');
+    exports.parse = (s) => {
+      if (typeof s !== 'string') throw new TypeError('text');
+      if (s.startsWith('(((') && threadId <= 2) { const end = Date.now() + 1300; while (Date.now() < end); }
+      return s.length;
+    };`);
+  const corpus = path.join(base, 'stalls-in');
+  fs.mkdirSync(corpus);
+  fs.writeFileSync(path.join(corpus, 'one'), '(((a');
+  const r = spawnSync(process.execPath, [FUZZ, '--auto', dir, '--corpus', corpus, '--time', '8', '-j', '1', '-o', path.join(base, 'stalls-out')], { encoding: 'utf8', env: { ...process.env, NODE_TEST_CONTEXT: undefined } });
+  assert.match(r.stdout, /findings: none/, r.stdout + r.stderr);
 });
 
 test('what looks like a hang at first and then runs out of memory is kept', { timeout: 60000, skip: process.platform === 'win32' && 'there it takes the whole process down' }, () => {
