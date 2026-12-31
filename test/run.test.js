@@ -314,6 +314,36 @@ test('what a callback does late is blamed on the input that started it', { timeo
   }
 });
 
+test('work that Node does not show is waited for: something packed, a key derived, a file read whole', { timeout: 200000 }, () => {
+  const made = (name, before, start) => {
+    const dir = pkg(name, `
+      ${before}
+      const kinds = { a: { size: 1 }, b: { size: 2 } };
+      exports.parse = (text, options, done) => {
+        if (typeof done !== 'function') throw new TypeError('done must be a function');
+        ${start}, () => done(null, text[0] === '#' ? kinds[text[1]].size : 0));
+      };`);
+    fs.writeFileSync(path.join(dir, 'big.txt'), Buffer.alloc(1 << 20, 32));
+    return dir;
+  };
+  for (const [name, before, start] of [
+    ['packed', "const { deflate } = require('zlib');", "deflate(Buffer.alloc(1 << 20, 'some text')"],
+    ['derived', "const { pbkdf2 } = require('crypto');", "pbkdf2('some text', 'salt', 5000, 32, 'sha256'"],
+    ['whole', "const fs = require('fs'), big = require('path').join(__dirname, 'big.txt');", 'fs.readFile(big'],
+  ]) {
+    finds(['--auto', made(name, before, start)], `${name}-out`, ['async'], 20);
+    shown(`${name}-out`, ['async']);
+  }
+});
+
+test('a repro of a parser that goes as deep as its input overflows the stack too', { timeout: 100000 }, () => {
+  const dir = pkg('steps', `
+    const into = (s, i) => (s[i] === '[' ? into(s, i + 1) : i);
+    exports.parse = (text) => { text = String(text); if (text.slice(0, 2) !== 'v1') throw new Error('unknown version'); return into(text, 2); };`);
+  finds(['--auto', dir], 'steps-out', ['stack'], 60);
+  shown('steps-out', ['stack']);
+});
+
 test('the same wrapper done well is silent', { timeout: 100000 }, () => {
   const dir = pkg('safe', `${WRAPPER}
     module.exports = function convert(name, cb) { execFile('convert', ['--', name], cb); };`);
@@ -325,6 +355,131 @@ test('a function that takes a path or a command may use it', { timeout: 100000 }
     exports.read = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { return ''; } };
     exports.run = (command, callback) => exec(command, () => callback());`);
   assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '10'], path.join(base, 'honest-out')), [], said);
+});
+
+test('a function that takes the path of a file gets one with the input in it', { timeout: 300000 }, () => {
+  const conf = pkg('settings', `
+    const fs = require('fs'), path = require('path');
+    const merge = (a, b) => {
+      for (const k in b) {
+        if (b[k] && typeof b[k] === 'object') { if (!a[k]) a[k] = {}; merge(a[k], b[k]); } else a[k] = b[k];
+      }
+      return a;
+    };
+    exports.load = (file) => {
+      if (path.extname(file) !== '.json') throw new Error('unknown kind of file');
+      return merge({}, JSON.parse(fs.readFileSync(file, 'utf8')));
+    };`);
+  finds(['--auto', conf, '--mode', 'load'], 'settings-out', ['pollution'], 60);
+  shown('settings-out', ['pollution']);
+  assert.ok(!fs.existsSync(path.join(base, 'settings-out', '.files')));
+  const image = pkg('image', `
+    const fs = require('fs');
+    exports.read = (file, options, cb) => {
+      fs.readFile(file, options.encoding || 'latin1', (e, s) => {
+        if (e) return cb(e);
+        if (s.slice(0, 3) !== 'IMG') return cb(new Error('not an image'));
+        let i = 3;
+        while (i < s.length) i += s.charCodeAt(i);
+        cb(null, i);
+      });
+    };`);
+  finds(['--auto', image], 'image-out', ['hang'], 60);
+  shown('image-out', ['hang']);
+  assert.ok(!fs.readdirSync(path.join(base, 'image-out', 'findings')).some((d) => d.startsWith('async')), said);
+  const nested = pkg('nested', `
+    const fs = require('fs').promises;
+    exports.Reader = class Reader {
+      constructor() { this.depth = 0; }
+      async loadFile(file) {
+        const b = await fs.readFile(file);
+        const into = (i) => (b[i] === 40 ? into(i + 1) : b[i] === 41 ? into(i - 1) : i);
+        return into(0);
+      }
+    };`);
+  finds(['--auto', nested], 'nested-out', ['stack'], 60);
+  shown('nested-out', ['stack']);
+});
+
+test('functions that read, cache, stat and copy the file they are given are silent', { timeout: 100000 }, () => {
+  const dir = pkg('reader', `
+    const fs = require('fs');
+    const seen = new Map();
+    exports.load = async (file) => {
+      if (!seen.has(file)) seen.set(file, JSON.parse(await fs.promises.readFile(file, 'utf8')));
+      return seen.get(file);
+    };
+    exports.loadSync = (file, reviver) => JSON.parse(fs.readFileSync(file, 'utf8'), reviver);
+    exports.size = (file, cb) => fs.stat(file, (e, s) => cb(e, s && s.size));
+    exports.lines = (file, each, cb) => fs.readFile(file, 'utf8', (e, s) => { if (e) return cb(e); s.split('\\n').forEach(each); cb(null); });
+    exports.backup = (file, cb) => fs.readFile(file, (e, b) => {
+      if (e) return cb(e);
+      fs.writeFile(file + '.tmp', b, (e2) => (e2 ? cb(e2) : fs.rename(file + '.tmp', file + '.bak', cb)));
+    });`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'reader-out')), [], said);
+});
+
+const HEAD = (body) => `
+  const fs = require('fs');
+  exports.head = (file) => {
+    const fd = fs.openSync(file, 'r');
+    ${body}
+  };
+  exports.sum = async (file) => {
+    const h = await fs.promises.open(file);
+    const b = await h.read(Buffer.alloc(16), 0, 16, 0);
+    if (b.bytesRead < 3) throw new Error('empty');
+    await h.close();
+    return b.bytesRead;
+  };
+  exports.kind = (file, cb) => {
+    fs.open(file, 'r', (e, fd) => {
+      if (e) return cb(e);
+      fs.read(fd, Buffer.alloc(4), 0, 4, 0, (e2, n, b) => {
+        if (e2) return cb(e2);
+        fs.close(fd, () => cb(null, b.toString('hex')));
+      });
+    });
+  };`;
+
+test('a file that stays open when the call fails, returns early or cannot read it', { timeout: 200000 }, () => {
+  const dir = pkg('open', HEAD(`
+    const b = Buffer.alloc(8);
+    if (fs.readSync(fd, b, 0, 8, 0) > 4 && b[0] === 35) return null;
+    fs.closeSync(fd);
+    return b.toString('latin1');`));
+  finds(['--auto', dir], 'open-out', ['handle', 'fault'], 40);
+  const list = report.load(path.join(base, 'open-out'));
+  assert.deepStrictEqual(list.map((f) => f.signature).sort(), ['fault fs.read @ index.js:21: a file it opened stays open', 'handle @ index.js:12 < sum', 'handle @ index.js:4 < head'], said);
+  assert.ok(list.every((f) => f.script.shows === 'yes'), JSON.stringify(list.map((f) => f.script)));
+});
+
+test('files that close a moment later, or that the caller is given to close, are silent', { timeout: 200000 }, () => {
+  const dir = pkg('shut', `
+    const fs = require('fs');
+    exports.lines = (file, cb) => {
+      let s = '';
+      const from = fs.createReadStream(file);
+      from.on('error', cb).on('data', (d) => { s += d; if (s[0] === '#') { from.destroy(); cb(new Error('a comment')); } }).on('end', () => cb(null, s.split('\\n').length));
+    };
+    exports.open = (file) => { const fd = fs.openSync(file, 'r'); return { fd, close: () => fs.closeSync(fd) }; };
+    exports.stream = (file) => fs.createReadStream(file);
+    exports.entries = (file, options, callback) => {
+      if (!callback) callback = (e) => { if (e) throw e; };
+      fs.open(file, 'r', (e, fd) => { if (e) callback(e); else fs.close(fd, () => callback(null, 1)); });
+    };
+    exports.number = (file) => fs.openSync(file, 'r');
+    exports.Log = class Log {
+      load(file) { this.fd = fs.openSync(file, 'r'); if (fs.readFileSync(this.fd, 'latin1')[0] === '#') throw new Error('a comment'); }
+      close() { fs.closeSync(this.fd); }
+    };
+    let shared;
+    exports.first = (file) => { if (!shared) shared = fs.openSync(file, 'r'); return fs.fstatSync(shared).size; };
+    exports.head = async (file) => {
+      const h = await fs.promises.open(file);
+      try { const b = await h.read(Buffer.alloc(16), 0, 16, 0); if (b.bytesRead < 3) throw new Error('empty'); return b.bytesRead; } finally { setImmediate(() => h.close()); }
+    };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '25'], path.join(base, 'shut-out')), [], said);
 });
 
 test('killing its own child, and touching a file it only reads', { timeout: 100000 }, () => {

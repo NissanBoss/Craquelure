@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const { Runner, Hub } = require('./lib/runner');
 const { Mutator } = require('./lib/mutate');
 const { Corpus, loadDir, safeMode } = require('./lib/corpus');
-const { minimize } = require('./lib/minimize');
+const { minimize, taller } = require('./lib/minimize');
 const dict = require('./lib/dict');
 const { makeRng } = require('./lib/rng');
 const { makeFilter } = require('./lib/filter');
@@ -18,6 +18,7 @@ const { PAYLOADS } = require('./lib/payloads');
 const report = require('./lib/report');
 const changed = require('./lib/changed');
 const faults = require('./lib/faults');
+const files = require('./lib/files');
 const { isProgram } = require('./lib/programs');
 
 if (!process.env.FUZZ_NO_RELAUNCH) {
@@ -293,6 +294,7 @@ const EXPECT = {
   law: 'Run repro-then.mjs too: the package keeps this rule for every other input.',
   changed: 'Run it with the old version installed too: the answer is different, and the code that gives it is what changed.',
   never: 'It ends without an answer: Node leaves with code 13 when a top-level await can never go on.',
+  handle: 'The first lines keep count of the files that are opened and closed, and say which are still open when there is nothing left to run.',
   fault: 'The first lines make one call fail, as a full disk, a folder without permission or a missing program would.',
   timing: 'It makes the same call twice, with the answers in the order they were asked for and then with one of them last, as a slower disk would give it.',
   gadget: 'The first line is what a prototype pollution elsewhere would leave.',
@@ -338,6 +340,27 @@ function ends(body, back = '() => { ended = true; }') {
   return `${said}${body.replace(/console\.log\('result:', (?:await )?([^]*)\);\s*$/, "console.log('result:', await ($1));\n")}ended = true;\n`;
 }
 
+const WATCHED = `const held = new Map();
+{
+  const { open, openSync, close, closeSync } = fs;
+  const real = fs.promises.open;
+  fs.openSync = (...a) => { const fd = openSync(...a); held.set(fd, a[0]); return fd; };
+  fs.open = (...a) => { const cb = a.pop(); open(...a, (e, fd) => { if (!e) held.set(fd, a[0]); cb(e, fd); }); };
+  fs.closeSync = (fd) => { held.delete(fd); closeSync(fd); };
+  fs.close = (fd, ...a) => { held.delete(fd); close(fd, ...a); };
+  fs.promises.open = async (...a) => {
+    const h = await real(...a), end = h.close;
+    held.set(h, a[0]);
+    h.close = () => { held.delete(h); return end.call(h); };
+    return h;
+  };
+  sync();
+}
+process.on('exit', () => held.forEach((p) => console.log('it leaves a file open:', String(p))));
+`;
+const BUILTINS = ["import fs from 'node:fs';", "import { syncBuiltinESMExports as sync } from 'node:module';", ''].join('\n');
+const later = (body) => body.replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);');
+
 function slowed(fault, body) {
   const m = /^const bytes = [^]*?(?=console\.log\('result:', (?:await )?([^]*)\);\s*$)/m.exec(body);
   if (!m) throw new Error('no call to delay');
@@ -363,7 +386,7 @@ function broken(fault, body) {
   const by = lines.findIndex((l) => l.startsWith('if (out && '));
   if (well && by < 0) lines.push("console.log('it says it went well');");
   else if (well) lines[by] = lines[by].replace(/ }$/, " console.log('it says it went well'); }");
-  return [faults.breaks(fault), ...lines.slice(0, at), 'try {', '  arm();', ...lines.slice(at).map((l) => `  ${l}`), '} catch (e) {', '  ended = true;', "  console.log('the caller is told:', e && e.message);", '}', ''].join('\n');
+  return [faults.breaks(fault) + (fault.how === 'left' ? WATCHED : ''), ...lines.slice(0, at), 'try {', '  arm();', ...lines.slice(at).map((l) => `  ${l}`), '} catch (e) {', '  ended = true;', "  console.log('the caller is told:', e && e.message);", '}', ''].join('\n');
 }
 
 function reproScript(f, body) {
@@ -377,6 +400,8 @@ function reproScript(f, body) {
   if (f.gadget) return head.join('\n') + body.replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);');
   if (f.fault) return head.join('\n') + broken(f.fault, body);
   if (f.cat === 'never') return head.join('\n') + ends(body);
+  if (files.SHAPE.test(f.mode)) body = body.replace('() => {}', '(e) => { if (e) throw e; }');
+  if (f.cat === 'handle') return head.join('\n') + BUILTINS + WATCHED + later(body);
   if (f.cat === 'env') return head.join('\n') + "process.env.FZSECRET = 'this-should-stay-in-the-environment';\n" + body;
   if (f.cat === 'leftover' && f.first) {
     const lines = body.split('\n');
@@ -484,7 +509,12 @@ class Session {
     this.options = info.options || [];
   }
 
-  async closeRunners() { await Promise.all(this.runners.map((r) => r.close())); }
+  async closeRunners() {
+    await Promise.all(this.runners.map((r) => r.close()));
+    this.sweep();
+  }
+
+  sweep() { try { fs.rmSync(path.join(this.o.out, files.FOLDER), { recursive: true, force: true, maxRetries: 3 }); } catch (e) {} }
 
   say(msg) {
     if (process.stdout.isTTY) process.stdout.write('\r\x1b[K');
@@ -747,6 +777,10 @@ class Session {
         ? await minimize(it.bytes, async (b) => same(await this.exec(runner, { bytes: b, mode: it.mode }, { timeout, where: false, quick: r.cat !== 'memory', inspect: !c.alone })), costly ? 40 : 500, { zero: !costly, ms: costly ? 5000 : 8000 })
         : it.bytes;
 
+      if (clean && r.cat === 'stack') {
+        const tall = taller(min);
+        if (tall.length > min.length && same(await this.exec(runner, { bytes: tall, mode: it.mode }, { timeout }))) min = tall;
+      }
       if (hang && min.length !== it.bytes.length && (await this.exec(runner, { bytes: min, mode: it.mode }, { inspect: !c.alone })).cat !== 'hang') min = it.bytes;
       if (['pollution', 'static', 'global'].includes(r.cat) && min.length !== it.bytes.length) {
         await runner.restart();
@@ -1066,7 +1100,7 @@ class Session {
   async nested(runner) {
     const t0 = Date.now();
     runner.nextNest = t0 + 2000;
-    const fits = (m) => !m.includes('|') || /\|(str|buf|u8|ab|feed|chunks)$/.test(m);
+    const fits = (m) => !m.includes('|') || /\|(str|buf|u8|ab|feed|chunks)$/.test(m) || files.SHAPE.test(m);
     const pool = [...this.corpus.byMode].filter(([m]) => fits(m)).flatMap(([, list]) => list.filter((e) => !e.nested && e.ms <= 20 && e.bytes.length >= 16));
     if (!pool.length) { runner.nextNest = t0 + 10000; return; }
     const e = this.rng.pick(pool);
@@ -1348,6 +1382,7 @@ class Session {
   async fuzz() {
     const o = this.o;
     fs.mkdirSync(path.join(o.out, 'findings'), { recursive: true });
+    this.sweep();
     const died = this.fatal();
     if (process.connected) process.send({ fuzzing: o.out });
     const seeds = await this.seeds();
@@ -1368,7 +1403,7 @@ class Session {
     const auto = dict.fromSource(info.files, 1500);
     for (const t of info.tokens) auto.push(dict.toBytes(t));
     for (const [src] of info.regexes.slice(0, 400)) for (const t of regexgen.generate(src, this.rng, 2)) auto.push(dict.toBytes(t));
-    const texts = this.modes.filter((m) => !m.includes('|') || /\|(str|buf|u8|ab|multi)$/.test(m));
+    const texts = this.modes.filter((m) => !m.includes('|') || /\|(str|buf|u8|ab|multi)$/.test(m) || files.SHAPE.test(m));
     const each = info.regexes.slice(0, 200).map(([src]) => regexgen.pumps(src, this.rng).slice(0, 6)).map((list) => ['!', '\n!', '', '\n\n'].flatMap((tail) => list.map(([head, unit]) => ({ head: Buffer.from(head), unit: Buffer.from(unit), tail: Buffer.from(tail) }))));
     for (let k = 0; this.rePumps.length < 600 && each.some((x) => x.length > k); k++) {
       for (const list of each) if (list[k]) for (const mode of texts) this.rePumps.push({ p: list[k], mode });
@@ -1384,7 +1419,7 @@ class Session {
     this.mut = new Mutator(this.rng, { user, auto }, Math.min(o.maxLen, Math.max(64, maxSeed * 2)));
 
     const resumed = loadDir(path.join(o.out, 'corpus'), this.modes);
-    const raw = o.auto ? this.modes.filter((m) => /\|(str|buf|u8|ab|feed|chunks)$/.test(m)) : [];
+    const raw = o.auto ? this.modes.filter((m) => /\|(str|buf|u8|ab|feed|chunks)$/.test(m) || files.SHAPE.test(m)) : [];
     const extra = o.corpus.flatMap((d) => loadDir(path.resolve(d), this.modes, raw.length ? raw : this.modes.slice(0, 1)));
     this.starts = seeds;
     const initial = [...resumed, ...extra, ...seeds].filter((x) => !(this.aside || []).includes(x.mode) && (!o.only || this.modes.includes(x.mode)));

@@ -840,10 +840,11 @@ test('the source writes nowhere but the output folder, and opens no socket', () 
   const known = {
     'fuzz.js': ["path.join(this.o.out, 'changed.json')", "path.join(this.o.out, 'reach.json')", "path.join(o.out, 'gaps.json')", "path.join(this.o.out, 'status.txt')", "path.join(this.o.out, 'throws.log')", "path.join(this.o.out, 'findings.log')", "path.join(this.o.out, '.fatal-modes')",
       'dir', "path.join(dir, 'input.bin')", "path.join(dir, 'min.bin')", "path.join(dir, 'info.json')", "path.join(dir, this.o.auto ? 'repro.mjs' : 'repro.js')", "path.join(dir, `repro-${as.replace(/[^\\w.-]+/g, '_')}.mjs`)", "path.join(dir, 'repro-chain.mjs')",
-      'file', "path.join(o.out, 'findings')", "path.join(o.out, 'calls.json')", 'path.dirname(out)', 'out'],
-    'lib/check.js': ['copy', "path.join(dir, 'test.mjs')", "path.join(dir, 'info.json')"],
+      'file', "path.join(o.out, 'findings')", "path.join(o.out, 'calls.json')", 'path.join(this.o.out, files.FOLDER)', 'path.dirname(out)', 'out'],
+    'lib/check.js': ['copy', 'input', 'x', "path.join(dir, 'test.mjs')", "path.join(dir, 'info.json')"],
     'lib/corpus.js': ['d', 'path.join(d, hash)'],
     'lib/deps.js': ["path.join(out, 'report.md')", "path.join(out, 'report.sarif')", 'out'],
+    'lib/files.js': ['dir', 'file', 'old'],
     'lib/report.js': ['file', "path.join(dir, 'report.sarif')"],
     'lib/worker.js': ['opt.journal'],
   };
@@ -1116,4 +1117,30 @@ test('a call that ends late is told from one that never does', async () => {
   assert.strictEqual(waits.good, 0);
   const forgets = await never((b) => new Promise((ok) => { if (b.length < 2) ok(); }), Buffer.from('ab'), others, 1000, () => {});
   assert.deepStrictEqual(forgets, { promised: true, good: 3 });
+});
+
+test('a file made for a call keeps its own name and content, and its repro gets it ready made', () => {
+  const files = require('../lib/files');
+  const { K } = require('../lib/probe');
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-files-'));
+  const was = { files: K.files, feed: K.feed };
+  try {
+    files.keep(out, 1);
+    const [a, b] = ['one', 'two'].map((s) => K.feed(Buffer.from(s), '.json'));
+    assert.notStrictEqual(a, b);
+    assert.deepStrictEqual([a, b].map((f) => fs.readFileSync(f, 'utf8')), ['one', 'two']);
+    assert.strictEqual(K.feed(Buffer.from('one'), '.json'), a);
+    for (let i = 0; i < 100; i++) K.feed(Buffer.from([i]), '');
+    assert.ok(fs.readdirSync(path.join(out, files.FOLDER)).length <= 32);
+    assert.ok(files.ours(a) && files.ours(require('url').pathToFileURL(a).href) && !files.ours(path.join(out, 'other')));
+  } finally {
+    Object.assign(K, was);
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+  assert.deepStrictEqual(files.kinds(["x === '.yml' || /\\.toml$/.test(f)", "'.yml', '.js'"], ['a.json', 'b.png']), ['.yml', '.toml', '.json']);
+  const { lines } = files.script('.yml');
+  const made = [];
+  const body = files.ready(["const bytes = Buffer.from('6869', 'hex');", ...lines, 'f(file);', ''].join('\n'), (name, bytes) => { made.push([name, String(bytes)]); return `/x/${name}`; });
+  assert.deepStrictEqual(made, [['.check-0.yml', 'hi']]);
+  assert.strictEqual(body, "const bytes = Buffer.from('6869', 'hex');\nconst file = \"/x/.check-0.yml\";\nf(file);\n");
 });
