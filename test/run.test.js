@@ -1775,3 +1775,13 @@ test('an answer that comes late now and then is not another answer', { timeout: 
   const src = `let n = 0; exports.weigh = (s) => new Promise((ok) => { setTimeout(ok, n++ % 2 ? 160 : 1, String(s).length); });`;
   assert.deepStrictEqual(fuzz(['--auto', pkg('late-pkg', src), '--time', '8'], path.join(base, 'late')), [], said);
 });
+
+test('what looks like a hang at first and then runs out of memory is kept', { timeout: 60000, skip: process.platform === 'win32' && 'there it takes the whole process down' }, () => {
+  const src = `exports.parse = (s) => {
+    s = String(s);
+    if (s.length > 3 && s[0] === '#' && s[1] === '!') return Array.from({ length: 1e9 }, (_, i) => ({ i, s: [i] })).length;
+    return s.split(',').length;
+  };`;
+  const found = fuzz(['--auto', pkg('fills-pkg', src), '--time', '10', '--mem', '128', '--slow', '50', '--timeout', '700'], path.join(base, 'fills'));
+  assert.ok(found.includes('oom') || found.includes('hang'), said);
+});

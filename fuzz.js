@@ -627,12 +627,14 @@ class Session {
 
   async confirm(it, r, runner) {
     const o = this.o;
+    const fell = (x) => x.cat === 'oom' || x.cat === 'crash';
     if (r.cat === 'hang') {
       await runner.restart();
       let alone = true;
       let again = await this.exec(runner, it, { timeout: o.timeout * 3, inspect: false });
-      if (again.cat !== 'hang' && !(again.ms > o.slow)) { alone = false; again = await this.exec(runner, it, { timeout: o.timeout * 3 }); }
+      if (again.cat !== 'hang' && !fell(again) && !(again.ms > o.slow)) { alone = false; again = await this.exec(runner, it, { timeout: o.timeout * 3 }); }
       if (again.cat === 'hang') return { r: /^hang \(/.test(r.sig) ? again : r, repro: 'clean', alone };
+      if (fell(again)) return { r: again, repro: 'clean', alone };
       if (again.ms > o.slow && again.cat !== 'known') {
         return { r: { ...again, cat: 'slow', sig: `slow (${it.mode})`, msg: `${again.ms.toFixed(0)} ms (the first run hung past ${o.timeout} ms)` }, repro: 'clean' };
       }
@@ -649,15 +651,17 @@ class Session {
     }
     const same = (x) => x.cat === r.cat && (loose(r.cat, r.sig) || x.sig === r.sig);
     const timeout = o.timeout * 2;
-    let warm = false;
+    let warm = false, last = null;
     if (r.cat !== 'oom' && r.cat !== 'crash') warm = same(await this.exec(runner, it, { timeout }));
     for (const alone of r.cat === 'oom' || r.cat === 'crash' ? [true, false] : [false]) {
       await runner.restart();
       for (let i = 0; i < (r.cat === 'memory' ? 3 : 1); i++) {
         const again = await this.exec(runner, it, { detail: true, timeout, inspect: !alone });
+        last = r.cat === 'memory' ? again : null;
         if (same(again)) return { r: { ...r, msg: again.msg || r.msg, stack: again.stack || r.stack }, repro: 'clean', alone };
       }
     }
+    if (last && fell(last)) return { r: last, repro: 'clean', alone: false };
     if (/^memory: a loop @/.test(r.sig)) return null;
     return { r, repro: warm ? 'warm' : 'no' };
   }
