@@ -356,6 +356,8 @@ change nobody ran is not an audited change.
 | `stale`     | what was there before a `reset()` or `clear()` comes back |
 | `counter`   | a negative `length` or `size`, or one that is not a number |
 | `twice`     | the callback is called with an error and then again |
+| `never`     | a promise that never settles, a callback that never comes or a request nobody answers, with nothing left running that could do it, while other inputs do end |
+| `fault`     | one file or program it asks for fails, and the error escapes the caller, the call never ends or the callback runs twice: weak |
 | `random`    | a token or id that depends only on `Math.random` |
 | `iv`        | encrypts different inputs with the same IV |
 | `tmp`       | writes to a fixed name in the temp folder |
@@ -482,6 +484,34 @@ Each run carries its own async context, so a sink reached late is charged to
 the input that started it, and compared with that input, not with whichever one
 was running at the time.
 
+**Calls that never end.** An input that ends early and leaves a promise
+pending throws nothing, uses no CPU and prints nothing: the request just hangs
+until somebody restarts the server. A timer cannot tell it from a slow answer,
+so none decides here. While the call is open, the worker follows what Node still
+has alive through `async_hooks`: timers, sockets, files, anything that could
+wake it up. When nothing is left and the promise is still pending, it can no
+longer end, and that is a fact, not a timeout. It is only a finding if other
+inputs do end in the same function, because a `waitFor()` that waits is doing
+its job. The same goes for a callback and for a middleware that neither answers
+nor calls `next`.
+[PromiseKeeper](https://people.ece.ubc.ca/~saba/dl/promisekeeper.pdf) draws the
+promises of a program from its own tests and marks the ones left pending; here
+the fuzzer looks for the input that leaves them so.
+
+**When the disk is full.** The code that handles a failure is the code nobody
+runs. For inputs that end well, the worker notes each file and program the call
+asks for through a callback, a promise or a stream, and runs the input again
+once for each, making that one fail as it would outside: a folder without
+permission, a full disk, a program that is not installed. The caller has to hear
+of it once. If the error escapes to the process, the call never ends or the
+callback runs twice, it is a `fault`, and its `repro.mjs` makes the same call
+fail with a few lines anyone can read, against the real package.
+[FIFUZZ](https://www-users.cse.umn.edu/~kjlu/papers/fifuzz.pdf) and
+[FuzzERR](https://machiry.github.io/files/fuzzerr.pdf) do this to C programs
+and libraries, where the failure is a value the caller forgets to check; here it
+is an error with nobody listening. A synchronous call that fails throws, and
+that is already an answer, so those are left alone.
+
 **The script itself.** Repeating the input in a worker proves the bug, not the
 `repro.mjs` a maintainer will run. So at the end of a session each new
 `repro.mjs` is run once in a `node` process of its own, with the import pointed
@@ -545,6 +575,36 @@ from the input (`reading 'B'`) and not from the code (`.push`), the signature
 replaces it with `a key from the input`: before, a single read of `null` gave
 one finding per key.
 
+**What matters in the input.** A minimized input still does not say which of its
+bytes make the bug and which are only there to fill. The same neighbours answer
+it: a byte that no other value can replace has to be as it is, and one that any
+value can is free. The free ones are then filled at random all at once, eight
+times, and the report says whether they are free together or only one by one:
+
+```
+- input: "%{abc}" (6 bytes)
+- what matters in it: "%{" (bytes 0-1), "}" (byte 5) as it is; bytes 2-4 can be anything
+```
+
+The idea is from [Hypothesis](https://github.com/HypothesisWorks/hypothesis/issues/3411),
+which marks the arguments of a failing example that could be any other.
+
+**What was not reached.** "No findings" is worth what was run. At the end the
+session says how many blocks and named functions of the package some input got
+to, and which doors stayed shut, ordered by how much code is behind each: the
+condition that was never true, the function nobody called, the `catch` nothing
+threw into.
+
+```
+reached 88 of 112 blocks (78%) and 9 of 11 named functions
+  shut  lib/read.js:41  `if (header.version === 3)` never goes in (17 blocks)
+```
+
+It is the list to read before writing a target or adding a seed: one input that
+gets through a door, given with `--corpus`, opens it for the fuzzer too. The
+idea is from [Fuzz Introspector](https://github.com/ossf/fuzz-introspector), which
+does it for C and C++ projects with the call graph.
+
 **Output**, in `fuzz-out/<target>/`:
 
 ```
@@ -553,13 +613,14 @@ report.sarif   the same findings for GitHub code scanning
 findings/<category>-<hash>/
   min.bin      minimized input
   input.bin    original input
-  info.json    signature, message, stack, place in the original source, mode, whether it reproduces, seed, where it is decided
+  info.json    signature, message, stack, place in the original source, mode, whether it reproduces, seed, where it is decided, which bytes matter
   repro.mjs    standalone script for the maintainer
   test.mjs     a node:test that fails until the bug is fixed, when it shows from outside
 findings.log   one line per unique finding
 throws.log     one line per distinct exception
 changed.json   with --changed: each changed place and whether it ran
-gaps.json      what was not tried and why; the report ends with it
+gaps.json      what was not tried and why; the report says it too
+reach.json     how much of the code ran, and the doors that stayed shut
 corpus/<mode>/ the corpus and the input of each finding; the next run starts with them
 status.txt     status, count per category and which mutation operators work
 ```
@@ -573,7 +634,8 @@ else.
 
 **A test for each finding.** When the script shows the bug and the bug can be
 seen from outside (a hang, an overflowed stack, an exhausted heap, an error
-nobody caught, a written prototype, a secret in the result), the folder also has
+nobody caught, a written prototype, a secret in the result, a call that never
+ends), the folder also has
 a `test.mjs`. It fails while the package does that and passes once it is fixed,
 needs nothing from here, and a package that does not load fails it instead of
 passing for a fixed one. Copy it into the tests of a project that uses the
@@ -1225,8 +1287,21 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
 - **Where it is decided is a branch, not a value.** If what decides the bug is a
   number that goes through without changing branch (an index out of range, a
   depth), the neighbours cannot tell it apart and what is left is the stack or a
-  nearby line. It says where, not why, only with instrumentation, and costs up to
-  three seconds per finding.
+  nearby line. It says where, not why, only with instrumentation, and with the
+  bytes that matter costs up to four seconds per finding.
+- **What never ends is told by what is left.** A call that leaves a timer or a
+  socket open for good looks alive and is not a `never`. Neither is one that no
+  input makes end, because it may be waiting on purpose, nor a sequence of calls,
+  where what is missing may be the call that closes it.
+- **Failures come one at a time.** `fault` fails up to six calls of each input,
+  each with one error, the most likely one, and only with `--auto`. A package
+  that handles `ENOENT` but not `EACCES` shows up; one that only breaks when two
+  fail together does not. The network is always cut off, so its failures are part
+  of every run, and an error swallowed in silence is not reported: often that is
+  the intention. Synchronous calls, commands and long sequences are not tried.
+- **A door is not a bug.** What was not reached counts the blocks of the files that
+  were instrumented; what nothing loaded is listed apart, in what was not tried.
+  Code that ran is not code that was tested well.
 - **A filter is recognised from a few examples.** If it does not stop
   `javascript:alert(1)` or does not accept `https://example.com/a`, it is not
   taken as a filter and not looked at. There are only classes with a reader in
@@ -1294,6 +1369,8 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   in a fresh worker, and it says so when it could not be.
 - **The reproducer is part of the finding.** Minimal, standalone, and with the
   check that makes the bug visible, ready to paste into the report.
+- **A gap is not a pass.** What was not tried, not reached or could not be read is
+  said next to what was found.
 - **A hang has a line.** The loop stops on its own and says where; if it is
   inside a regex or engine code, the worker is paused through the inspector
   before it is killed.
