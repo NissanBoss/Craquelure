@@ -460,6 +460,49 @@ test('a client that checks what the server says is silent', { timeout: 100000 },
   assert.match(said, /fetched\|reply/);
 });
 
+test('a call that is cancelled ends once, tells the caller and leaves nothing on the signal', { timeout: 300000 }, () => {
+  const dir = pkg('naps', `
+    const later = (f) => setTimeout(f, 1);
+    exports.nap = (text, { signal } = {}) => new Promise((ok, no) => {
+      const t = later(() => ok(String(text).length));
+      if (signal) signal.addEventListener('abort', () => { clearTimeout(t); no(signal.reason); });
+    });
+    exports.lost = (text, options = {}) => new Promise((ok) => {
+      const t = later(() => { options.signal?.removeEventListener('abort', off); ok(String(text).trim()); });
+      const off = () => clearTimeout(t);
+      options.signal?.addEventListener('abort', off);
+    });
+    exports.loud = async (text, opts = {}) => {
+      const { signal } = opts;
+      new Promise((ok, no) => { if (signal) signal.addEventListener('abort', () => no(signal.reason), { once: true }); });
+      await new Promise(later);
+      return String(text).toUpperCase();
+    };`);
+  fuzz(['--auto', dir, '--time', '40', '--jobs', '2'], path.join(base, 'naps-out'));
+  const found = report.load(path.join(base, 'naps-out')).filter((f) => f.category === 'cancel');
+  assert.deepStrictEqual(found.map((f) => f.signature).sort(), [
+    'cancel lost (after): the call never ends', 'cancel lost (before): it answers as if nobody had cancelled',
+    'cancel loud (after): the error escapes the caller', 'cancel loud (before): it answers as if nobody had cancelled', 'cancel loud (kept): a listener stays on the signal',
+    'cancel nap (before): it answers as if nobody had cancelled', 'cancel nap (kept): a listener stays on the signal',
+  ], said);
+  shown('naps-out', ['cancel']);
+});
+
+test('calls that heed the signal, or hand it to Node, are silent', { timeout: 100000 }, () => {
+  const dir = pkg('heeds', `
+    const { setTimeout: sleep } = require('timers/promises');
+    exports.split = (text, opts = {}) => new Promise((ok, no) => {
+      const { signal } = opts;
+      if (signal && signal.aborted) return no(signal.reason);
+      const off = () => { clearTimeout(t); no(signal.reason); };
+      const t = setTimeout(() => { if (signal) signal.removeEventListener('abort', off); ok(String(text).split(',')); }, 1);
+      if (signal) signal.addEventListener('abort', off, { once: true });
+    });
+    exports.wait = (text, { signal } = {}) => sleep(1, String(text).length, { signal });
+    exports.asks = async (id, { signal } = {}) => (await fetch('https://api.example.com/' + encodeURIComponent(String(id)), { signal })).status;`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '20'], path.join(base, 'heeds-out')), [], said);
+});
+
 test('functions that read, cache, stat and copy the file they are given are silent', { timeout: 100000 }, () => {
   const dir = pkg('reader', `
     const fs = require('fs');
@@ -1743,6 +1786,14 @@ test('a package that remembers an option from an earlier call is started afresh 
   fuzz(['--auto', dir, '--time', '20'], path.join(base, 'remembers-out'));
   assert.match(said, /execs/);
   assert.doesNotMatch(said, /did not finish loading|worker gone/);
+});
+
+test('the repro reaches a function exported next to a default one', { timeout: 100000 }, () => {
+  const dir = pkg('beside', '');
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'beside', version: '1.0.0', type: 'module', main: 'index.js' }));
+  fs.writeFileSync(path.join(dir, 'index.js'), 'export default function first(s) { return s.length; }\nexport function deep(s, i = 0) { return s[i] === "[" ? deep(s, i + 1) + 1 : 0; }\n');
+  finds(['--auto', dir, '--mode', 'deep'], 'beside-out', ['stack'], 60);
+  shown('beside-out', ['stack']);
 });
 
 test('the repro reaches a function kept under a name with a dot', { timeout: 100000 }, () => {

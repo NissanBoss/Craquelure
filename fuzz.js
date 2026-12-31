@@ -18,6 +18,7 @@ const { PAYLOADS } = require('./lib/payloads');
 const report = require('./lib/report');
 const changed = require('./lib/changed');
 const faults = require('./lib/faults');
+const cancel = require('./lib/cancel');
 const files = require('./lib/files');
 const replies = require('./lib/replies');
 const { isProgram } = require('./lib/programs');
@@ -297,6 +298,7 @@ const EXPECT = {
   never: 'It ends without an answer: Node leaves with code 13 when a top-level await can never go on.',
   handle: 'The first lines keep count of the files that are opened and closed, and say which are still open when there is nothing left to run.',
   fault: 'The first lines make one call fail, as a full disk, a folder without permission or a missing program would.',
+  cancel: 'The first lines hand the call a signal, as a caller that may cancel would.',
   timing: 'It makes the same call twice, with the answers in the order they were asked for and then with one of them last, as a slower disk would give it.',
   gadget: 'The first line is what a prototype pollution elsewhere would leave.',
 };
@@ -381,14 +383,16 @@ function slowed(fault, body) {
 
 function broken(fault, body) {
   if (fault.slow) return slowed(fault, body);
-  const well = fault.how === 'silent' ? "if (!e) console.log('it says it went well'); " : '';
+  const says = { silent: 'it says it went well', ignored: 'it answers although it was cancelled' }[fault.how];
+  const well = says ? `if (!e) console.log('${says}'); ` : '';
   const lines = ends(body, `(${well ? 'e' : ''}) => { if (ended) console.log('it called back twice'); ${well}ended = true; }`).replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);').trimEnd().split('\n');
   const at = lines.findIndex((l) => l.startsWith('const bytes = '));
   if (at < 0) throw new Error('no call to wrap');
   const by = lines.findIndex((l) => l.startsWith('if (out && '));
-  if (well && by < 0) lines.push("console.log('it says it went well');");
-  else if (well) lines[by] = lines[by].replace(/ }$/, " console.log('it says it went well'); }");
-  return [faults.breaks(fault) + (fault.how === 'left' ? WATCHED : ''), ...lines.slice(0, at), 'try {', '  arm();', ...lines.slice(at).map((l) => `  ${l}`), '} catch (e) {', '  ended = true;', "  console.log('the caller is told:', e && e.message);", '}', ''].join('\n');
+  if (well && by < 0) lines.push(`console.log('${says}');`);
+  else if (well) lines[by] = lines[by].replace(/ }$/, ` console.log('${says}'); }`);
+  const first = fault.stop ? cancel.arms(fault) : faults.breaks(fault) + (fault.how === 'left' ? WATCHED : '');
+  return [first, ...lines.slice(0, at), 'try {', ...(fault.stop ? [] : ['  arm();']), ...(fault.stop ? cancel.handed(lines.slice(at).join('\n')).split('\n') : lines.slice(at)).map((l) => `  ${l}`), '} catch (e) {', '  ended = true;', "  console.log('the caller is told:', e && e.message);", '}', ''].join('\n');
 }
 
 function reproScript(f, body) {
@@ -1149,7 +1153,7 @@ class Session {
     const bare = this.modes.filter((m) => !this.corpus.byMode.has(m)).map((m) => [m, this.starts.filter((s) => s.mode === m).slice(0, 2)]);
     const times = (m) => this.hurt.get(m) || 0;
     const items = [...this.corpus.byMode, ...bare].filter(([m]) => !isProgram(m) && !/\|(told|seq|life)$/.test(m)).sort(([a], [b]) => times(a) - times(b))
-      .flatMap(([, list]) => list.filter((e) => !(e.ms > 20) && !e.struck).slice(0, 1)).slice(0, 12);
+      .flatMap(([, list]) => list.filter((e) => !(e.ms > 60) && !e.struck).slice(0, 1)).slice(0, 12);
     if (!items.length) { runner.nextFault = t0 + 10000; return; }
     for (const e of items) { e.struck = true; this.hurt.set(e.mode, times(e.mode) + 1); }
     const r = await runner.faults(items);
@@ -1158,13 +1162,13 @@ class Session {
     this.execs += r.runs || 0;
     if (r.tried) for (const e of items.slice(r.tried)) e.struck = false;
     for (const x of r.found || []) {
-      const cat = x.slow ? 'timing' : 'fault';
+      const cat = x.stop ? 'cancel' : x.slow ? 'timing' : 'fault';
       const key = `${cat}|${x.sig}`;
       if (this.findings.has(key) || this.inflight.has(key) || this.o.ignore.some((re) => re.test(x.sig))) continue;
       this.inflight.add(key);
       try {
         await runner.restart();
-        const only = { name: x.name, nth: x.nth, how: x.how, slow: x.slow };
+        const only = x.stop ? { stop: true, how: x.how, when: x.when, spot: x.spot } : { name: x.name, nth: x.nth, how: x.how, slow: x.slow };
         const again = async (bytes) => ((await runner.faults([{ bytes, mode: x.mode }], only)).found || []).some((y) => y.sig === x.sig);
         if (!await again(x.bytes)) { this.flaky++; continue; }
         const min = await minimize(x.bytes, again, 60, { ms: 4000 });
@@ -1599,7 +1603,7 @@ class Session {
       const r = await runner.gadgets([{ bytes: inputs[0], mode: f.mode }], [name]);
       return r.found && r.found.length ? `still reaches ${r.found[0].sink}` : null;
     }
-    if (f.category === 'fault' || f.category === 'timing') {
+    if (['fault', 'timing', 'cancel'].includes(f.category)) {
       const r = await runner.faults([{ bytes: inputs[0], mode: f.mode }], f.fault);
       return r.found && r.found.length ? (r.found[0].sig === f.signature ? 'same place' : `now at ${r.found[0].sig}`) : null;
     }
@@ -1611,7 +1615,7 @@ class Session {
   }
 
   async around(runner, f, inputs) {
-    if (['complexity', 'growth', 'leak', 'oom', 'gadget', 'fault', 'timing'].includes(f.category)) return null;
+    if (['complexity', 'growth', 'leak', 'oom', 'gadget', 'fault', 'timing', 'cancel'].includes(f.category)) return null;
     const e = { bytes: inputs[0], mode: f.mode };
     for (let i = 0; i < 60; i++) {
       const items = Array.from({ length: 64 }, () => this.mut.mutate(i % 2 ? e : { bytes: inputs[1], mode: f.mode }, this.corpus));
