@@ -789,6 +789,46 @@ test('what was not tried goes to the report, without the paths of the disk', () 
   fs.rmSync(dir, { recursive: true });
 });
 
+test('nothing a package asks of fs is written, whatever functions this Node has', { timeout: 60000 }, () => {
+  const r = require('child_process').spawnSync(process.execPath, ['-e', `
+    const { setTimeout } = globalThis;
+    const fs = require('fs'), path = require('path'), { rmSync } = fs;
+    const box = fs.mkdtempSync(path.join(require('os').tmpdir(), 'fz-box-'));
+    const keep = path.join(box, 'keep'), spare = path.join(box, 'spare');
+    fs.writeFileSync(keep, 'keep');
+    fs.mkdirSync(spare);
+    const { K, install } = require('./lib/probe');
+    install();
+    require('./lib/detect').install(() => [box]);
+    process.on('uncaughtException', () => {});
+    const seen = () => { K.armed = false; const s = fs.readdirSync(box).map((f) => { const t = fs.statSync(path.join(box, f)); return [f, t.size, t.mode, t.isFile() && t.mtimeMs].join(); }).sort().join(' '); K.armed = true; return s; };
+    (async () => {
+      const was = seen(), wrote = [];
+      for (const [where, o] of [['fs', fs], ['fs.promises', fs.promises]]) for (const name of Object.keys(o)) {
+        if (typeof o[name] !== 'function' || /watch/i.test(name)) continue;
+        const to = path.join(box, 'new');
+        for (const args of [[to], [to, 'text'], [keep], [keep, to], [keep, 'text'], [spare], [spare, { recursive: true }], [to, 'w'], [keep, 0o444], [keep, 1, 1], [{ dest: to, sync: true }]]) {
+          try {
+            const x = /^[A-Z]/.test(name) ? new o[name](...args) : o[name](...args, ...(where === 'fs' && !/Sync$/.test(name) ? [() => {}] : []));
+            if (x && x.on) x.on('error', () => {});
+            if (x && x.then) await Promise.race([x.catch(() => {}), new Promise((ok) => setTimeout(ok, 50))]);
+            if (x && typeof x.write === 'function') x.write('hello');
+          } catch (e) {}
+        }
+        await new Promise((ok) => setTimeout(ok, 5));
+        if (seen() !== was) { wrote.push(where + '.' + name); break; }
+      }
+      require('v8').writeHeapSnapshot(path.join(box, 'heap'));
+      process.report.writeReport(path.join(box, 'report'));
+      if (seen() !== was) wrote.push('a snapshot');
+      K.armed = false;
+      rmSync(box, { recursive: true, force: true });
+      process._rawDebug('wrote: ' + (wrote.join() || 'nothing'));
+      process.exit();
+    })();`], { cwd: ROOT, encoding: 'utf8' });
+  assert.match(r.stderr, /^wrote: nothing$/m, r.stderr);
+});
+
 test('the source writes nowhere but the output folder, and opens no socket', () => {
   const { parse, walk } = require('../lib/instrument');
   const WRITES = /^(writeFile|appendFile|mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|symlink|link|truncate|ftruncate|chmod|chown|utimes|open|createWriteStream)(Sync)?$/;

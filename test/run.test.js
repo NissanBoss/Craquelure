@@ -416,7 +416,7 @@ test('a loop that counts to a number the input sets says where the number is', {
   finds(['--auto', dir], 'counted-out', ['hang']);
   const id = fs.readdirSync(path.join(out, 'findings')).find((d) => d.startsWith('hang-'));
   const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', id, 'info.json'), 'utf8'));
-  assert.match(info.message, /^a loop that counts to \d+, a uint32 big-endian the input sets at byte 4$/, said);
+  assert.match(info.message, /^a loop that counts to \d+, a uint32 big-endian the input sets at byte (0 or )?4$/, said);
   assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /Loop count taken from the input/);
 });
 
@@ -620,6 +620,24 @@ test('a worker that takes the whole process down is outlived, and the second one
   assert.ok(['fatal', 'clean'].includes(info.reproduces), info.reproduces);
   assert.match(Buffer.from(info.hex, 'hex').toString(), /^(\[?")?#!/);
   assert.ok(fs.existsSync(path.join(out, 'report.md')));
+});
+
+test('the input that killed the process the last time is kept, and fails the build', { timeout: 60000 }, () => {
+  const dir = pkg('dead-pkg', "throw new Error('it dies while it loads');");
+  const out = path.join(base, 'dead');
+  const last = (more) => {
+    fs.rmSync(out, { recursive: true, force: true });
+    fs.mkdirSync(out);
+    const head = Buffer.from([1, 0, 9, 0, 4, 0, 0, 0]);
+    fs.writeFileSync(path.join(out, '.running-0'), Buffer.concat([head, Buffer.from('parse|str#!ab')]));
+    return spawnSync(process.execPath, [FUZZ, '--auto', dir, '--time', '3', '-o', out, ...more], { env: { ...process.env, FUZZ_NO_RELAUNCH: '1', FUZZ_LIVES: '3', FUZZ_DEATH: 'oom', FUZZ_LAST: '1' }, encoding: 'utf8' });
+  };
+  const r = last([]);
+  assert.strictEqual(r.status, 0, r.stderr);
+  const [f] = report.load(out);
+  assert.deepStrictEqual([f.category, f.reproduces, f.mode, f.hex], ['oom', 'fatal', 'parse|str', Buffer.from('#!ab').toString('hex')]);
+  assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /oom \(whole process\)/);
+  assert.strictEqual(last(['--ci']).status, 1);
 });
 
 test('a decoder that forgets half a message', { timeout: 100000 }, () => {

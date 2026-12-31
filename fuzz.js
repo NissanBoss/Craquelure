@@ -23,12 +23,12 @@ const { isProgram } = require('./lib/programs');
 if (!process.env.FUZZ_NO_RELAUNCH) {
   const cp = require('child_process');
   const t0 = Date.now();
-  let lives = 0, crashes = 0, quitting = false, death = '', running = null;
+  let lives = 0, crashes = 0, last = false, quitting = false, death = '', running = null;
   const noise = /^\s*\d+: [0-9A-Fa-f]{8,16} |^<--- (Last few GCs|JS stacktrace) --->|^\[\d+:[0-9A-Fa-f]+\]\s+\d+ ms: |^----- Native stack trace -----|^\s*$/;
-  const go = (argv = process.argv.slice(2)) => {
-    const child = running = cp.spawn(process.execPath, [...process.execArgv, __filename, ...argv], {
+  const go = () => {
+    const child = running = cp.spawn(process.execPath, [...process.execArgv, __filename, ...process.argv.slice(2)], {
       stdio: ['inherit', 'inherit', 'pipe', 'ipc'],
-      env: { ...process.env, FUZZ_NO_RELAUNCH: '1', FUZZ_LIVES: String(lives + crashes), FUZZ_DEATH: death, FUZZ_SPENT: String(Date.now() - t0) },
+      env: { ...process.env, FUZZ_NO_RELAUNCH: '1', FUZZ_LIVES: String(lives + crashes), FUZZ_DEATH: death, FUZZ_LAST: last ? '1' : '', FUZZ_SPENT: String(Date.now() - t0) },
     });
     let rest = '', fatal = '';
     const heard = (l) => {
@@ -51,7 +51,7 @@ if (!process.env.FUZZ_NO_RELAUNCH) {
       setTimeout(() => { child.kill('SIGKILL'); process.exit(m.code); }, 1500);
     });
     child.on('close', (code, sig) => {
-      const died = fuzzing && !done && !quitting && (sig || (code > 2 && code !== 130));
+      const died = fuzzing && !done && !quitting && !last && (sig || (code > 2 && code !== 130));
       const heap = fatal ? /Allocation failed|out of memory|heap limit/i.test(fatal) : !(sig === 'SIGSEGV' || code === 139 || code === 3221225477);
       if (!fatal && !heap) fatal = 'segmentation fault';
       death = died ? (heap ? 'oom' : 'node') : '';
@@ -69,9 +69,8 @@ if (!process.env.FUZZ_NO_RELAUNCH) {
       }
       if (died && fs.existsSync(path.join(fuzzing, 'findings'))) {
         console.error(`\nthe fuzzer died ${lives + crashes + 1} times; stopping here`);
-        lives = crashes = 0;
-        death = '';
-        go(['--report', fuzzing]);
+        last = true;
+        go();
         return;
       }
       process.exit(sig ? 1 : code);
@@ -440,6 +439,8 @@ class Session {
     this.aimAt = 0;
     this.starts = [];
     this.hurt = new Map();
+    this.fresh = new Set();
+    this.paths = [];
   }
 
   async seeds() {
@@ -813,7 +814,7 @@ class Session {
       fault: f.fault,
     };
     info.reported = report.already(this.reported, info);
-    if (!info.reported && !this.findings.has(f.key)) this.fresh = (this.fresh || 0) + 1;
+    if (!info.reported && !this.findings.has(f.key)) this.fresh.add(id);
     fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify(info, null, 2) + '\n');
     if (this.target.repro) {
       try {
@@ -856,8 +857,8 @@ class Session {
         const { id, dir, ...info } = f;
         fs.writeFileSync(path.join(dir, 'info.json'), JSON.stringify({ ...info, before: `${name}@${version || '?'}` }, null, 2) + '\n');
         same++;
+        this.fresh.delete(id);
       }
-      this.fresh = (this.fresh || 0) - same;
       this.say(`${same} of ${list.length} finding${list.length === 1 ? '' : 's'} already in ${name}@${version || '?'}`);
     } catch (e) {
       this.gaps.push(['old', `the older version did not run, so every finding counts as new: ${String(e && e.message).trim().split('\n').slice(0, 2).join(' ').slice(0, 200)}`]);
@@ -1352,9 +1353,12 @@ class Session {
     const seeds = await this.seeds();
     const warm = [];
     for (const m of this.modes) { const s = seeds.find((x) => x.mode === m); if (s) warm.push(s); }
-    await this.startRunners(o.jobs, warm.slice(0, 8));
+    if (+process.env.FUZZ_LIVES) for (const f of report.load(o.out)) if (!f.reported && Date.parse(f.foundAt) >= this.start - (+process.env.FUZZ_SPENT || 0)) this.fresh.add(f.id);
     for (const f of died) this.save(f);
     if (died.note) this.say(died.note);
+    if (process.env.FUZZ_LAST) { console.log(`summary in ${report.write(o.out)}`); return; }
+    this.readme = undefined;
+    await this.startRunners(o.jobs, warm.slice(0, 8));
 
     const user = [...dict.BUILTIN, ...(this.target.dict || [])].map(dict.toBytes);
     for (const f of o.dict) user.push(...dict.parseDict(fs.readFileSync(f, 'utf8')));
@@ -1663,7 +1667,7 @@ async function main() {
   else {
     if (o.ci && !o.time) o.time = 60;
     await s.fuzz();
-    if (o.ci && s.fresh) { console.log(`${s.fresh} new finding${s.fresh > 1 ? 's' : ''}; failing the build`); code = 1; }
+    if (o.ci && s.fresh.size) { console.log(`${s.fresh.size} new finding${s.fresh.size > 1 ? 's' : ''}; failing the build`); code = 1; }
   }
   leave(code);
 }

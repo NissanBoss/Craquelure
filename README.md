@@ -549,8 +549,9 @@ little by little, but a single huge allocation (a string that doubles) makes V8
 stop the whole process. The fuzzer starts again where it was, and from then on
 each worker writes to disk the input it is running. The next time, that input
 is kept as an `oom` with `reproduces: fatal`, without running it again. After
-three restarts it stops and writes the report. Node 26 catches more of these
-inside the worker, and then it is a plain `oom`.
+three restarts it stops and writes the report, with the input that did it the last
+time; with `--ci` that fails the build like any other finding. Node 26 catches
+more of these inside the worker, and then it is a plain `oom`.
 Before it gets there, every loop looks at the heap now and then: one that has
 grown it by more than half of `--mem` in a single run is stopped and kept as a
 `memory` finding ("a loop grows the heap by 300 MB while it counts to
