@@ -797,6 +797,10 @@ test('nothing a package asks of fs is written, whatever functions this Node has'
     const keep = path.join(box, 'keep'), spare = path.join(box, 'spare');
     fs.writeFileSync(keep, 'keep');
     fs.mkdirSync(spare);
+    const { writeFileSync } = fs;
+    fs.madeUpSync = (p) => writeFileSync(p, 'x');
+    fs.madeUp = (p, cb) => { writeFileSync(p, 'x'); setImmediate(cb); };
+    fs.promises.madeUp = async (p) => writeFileSync(p, 'x');
     const { K, install } = require('./lib/probe');
     install();
     require('./lib/detect').install(() => [box]);
