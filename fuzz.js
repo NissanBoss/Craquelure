@@ -723,9 +723,9 @@ class Session {
         if (same(d)) { msg = d.msg || msg; stack = d.stack || stack; also = d.also || also; first = d.first || first; }
       }
       if (it.note) msg = msg ? `${msg}; ${it.note}` : it.note;
-      let why = null;
-      if (clean && !costly && this.o.instrument) { try { why = await runner.cause({ bytes: min, mode: it.mode }, r.cat, r.sig); } catch (e) {} }
-      this.save({ key, cat: r.cat, sig: r.sig, msg, stack, ms: r.ms, mode: it.mode, input: it.bytes, min, repro, also, why, first });
+      let why = null, parts = null;
+      if (clean && !costly && this.o.instrument) { try { ({ why, parts } = await runner.cause({ bytes: min, mode: it.mode }, r.cat, r.sig)); } catch (e) {} }
+      this.save({ key, cat: r.cat, sig: r.sig, msg, stack, ms: r.ms, mode: it.mode, input: it.bytes, min, repro, also, why, parts, first });
     } finally {
       this.inflight.delete(key0);
       if (loop) this.inflight.delete('loop|' + loop);
@@ -769,7 +769,7 @@ class Session {
       category: f.cat, signature: f.sig, reproduces: f.repro, mode: f.mode, undocumented: this.undocumented(f.mode) || undefined,
       called: this.called(f.mode),
       length: f.input.length, minLength: f.min.length, ms: f.ms !== undefined ? Math.round(f.ms) : undefined,
-      message: this.tidy(f.msg), stack: report.frames(this.tidy(f.stack)) || undefined, source: report.original(f.stack) || undefined, cause: f.why && f.why.length ? f.why : undefined, hex: hex(f.min),
+      message: this.tidy(f.msg), stack: report.frames(this.tidy(f.stack)) || undefined, source: report.original(f.stack) || undefined, cause: f.why && f.why.length ? f.why : undefined, matters: f.parts || undefined, hex: hex(f.min),
       pump: f.pump ? { head: hex(f.pump.head), unit: hex(f.pump.unit), n: f.pump.n, tail: hex(f.pump.tail) } : undefined,
       stubs: this.stubs && this.stubs.length ? this.stubs : undefined,
       packages: this.paths.length ? this.paths.map((x) => `${x.name}@${x.version}`) : undefined,
@@ -1095,6 +1095,17 @@ class Session {
     runner.nextFault = Date.now() + Math.max(500, 5 * (Date.now() - t0));
   }
 
+  async reach(runner) {
+    const been = new Set();
+    for (const f of this.features) { const m = /^(\w+:\d+):\d+$/.exec(f); if (m) been.add(m[1]); }
+    let r = null;
+    try { r = await runner.reach([...been]); } catch (e) {}
+    if (!r || !r.blocks) return;
+    fs.writeFileSync(path.join(this.o.out, 'reach.json'), JSON.stringify(r, null, 2) + '\n');
+    for (const l of report.reached(r, 3)) console.log(l);
+    if (r.shut > 3) console.log(`  and ${r.shut - 3} more in ${path.join(this.o.out, 'reach.json')}`);
+  }
+
   async chains(runner) {
     const read = (id) => { try { return JSON.parse(fs.readFileSync(path.join(this.o.out, 'findings', id, 'info.json'), 'utf8')); } catch (e) { return null; } };
     const all = [...this.findings.values()];
@@ -1388,6 +1399,7 @@ class Session {
     }
     if (o.auto) await this.chains(this.runners[0]);
     if (o.auto && o.changed) await this.inOld();
+    if (o.cov && o.instrument) await this.reach(this.runners[0]);
     await this.closeRunners();
     if (this.made && this.made.size) await this.scripts();
     const loading = Math.round((ready - this.start) / 1000), left = Math.round((over - ready) / 1000);

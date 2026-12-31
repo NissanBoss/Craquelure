@@ -1047,6 +1047,7 @@ test('a crash points back to the line that set it up', { timeout: 200000 }, () =
   const info = JSON.parse(fs.readFileSync(path.join(out, 'findings', ids[0], 'info.json'), 'utf8'));
   assert.match(info.signature, /a key from the input/);
   assert.ok(info.cause && info.cause[0].code === 'opts.kinds = null;', JSON.stringify(info.cause));
+  assert.ok(info.matters && info.matters.list.some((p) => p.how === 'fixed'), JSON.stringify(info.matters));
   assert.match(fs.readFileSync(path.join(out, 'report.md'), 'utf8'), /only when: index\.js:\d+ `opts\.kinds = null;`/);
 });
 
@@ -1755,4 +1756,17 @@ test('a file or a program that fails is a finding when nobody hears of it, and n
   const script = path.join(out, 'findings', found.find((f) => /keep/.test(f.signature)).id, 'test.mjs');
   assert.ok(!passes('faulty-pkg', src, script));
   assert.ok(passes('faulty-pkg', src.replace('if (!e) ok', 'if (e) no(e); else ok'), script));
+});
+
+test('what no input got to is said, with the door that shuts it', { timeout: 60000 }, () => {
+  const out = path.join(base, 'shut');
+  fuzz(['--auto', pkg('shut-pkg', `
+    const crypto = require('crypto');
+    function inside(s) { let n = 0; for (const c of s) { if (c === 'a') n++; else n--; } return n; }
+    exports.open = (s) => (crypto.createHash('sha256').update(String(s)).digest('hex') === 'never' ? inside(s) : 1);
+    exports.plain = (s) => { if (typeof s === 'string') return s.length; return 0; };`), '--time', '5'], out);
+  const r = JSON.parse(fs.readFileSync(path.join(out, 'reach.json'), 'utf8'));
+  assert.deepStrictEqual(r.list[0], { where: 'index.js:3', kind: 'function', text: 'inside', blocks: 4 });
+  assert.ok(r.ran > 3 && r.ran < r.blocks && r.called === 2 && r.functions === 3, JSON.stringify(r));
+  assert.match(said, /shut {2}index\.js:3 {2}`inside` is never called \(4 blocks\)/);
 });

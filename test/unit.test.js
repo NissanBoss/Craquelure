@@ -794,7 +794,7 @@ test('the source writes nowhere but the output folder, and opens no socket', () 
   const WRITES = /^(writeFile|appendFile|mkdir|mkdtemp|rm|rmdir|unlink|rename|copyFile|cp|symlink|link|truncate|ftruncate|chmod|chown|utimes|open|createWriteStream)(Sync)?$/;
   const NETWORK = new Set(['net', 'http', 'https', 'http2', 'tls', 'dgram', 'dns', 'cluster', 'undici', 'ws']);
   const known = {
-    'fuzz.js': ["path.join(this.o.out, 'changed.json')", "path.join(o.out, 'gaps.json')", "path.join(this.o.out, 'status.txt')", "path.join(this.o.out, 'throws.log')", "path.join(this.o.out, 'findings.log')", "path.join(this.o.out, '.fatal-modes')",
+    'fuzz.js': ["path.join(this.o.out, 'changed.json')", "path.join(this.o.out, 'reach.json')", "path.join(o.out, 'gaps.json')", "path.join(this.o.out, 'status.txt')", "path.join(this.o.out, 'throws.log')", "path.join(this.o.out, 'findings.log')", "path.join(this.o.out, '.fatal-modes')",
       'dir', "path.join(dir, 'input.bin')", "path.join(dir, 'min.bin')", "path.join(dir, 'info.json')", "path.join(dir, this.o.auto ? 'repro.mjs' : 'repro.js')", "path.join(dir, `repro-${as.replace(/[^\\w.-]+/g, '_')}.mjs`)", "path.join(dir, 'repro-chain.mjs')",
       'file', "path.join(o.out, 'findings')", "path.join(o.out, 'calls.json')", 'path.dirname(out)', 'out'],
     'lib/check.js': ['copy', "path.join(dir, 'test.mjs')", "path.join(dir, 'info.json')"],
@@ -979,6 +979,45 @@ test('the scanner says what it could not read and goes on', { skip: process.plat
     assert.deepStrictEqual(r.hits.map((h) => h.kind), ['code']);
     assert.match(r.skipped.join(), /dead\.js: ENOENT/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the bytes a finding needs are told from the ones that are only there', () => {
+  const { neighbors, others, parts, filled } = require('../lib/cause');
+  const { matters } = require('../lib/report');
+  const told = (text, bad) => {
+    const bytes = new Uint8Array(Buffer.from(text));
+    const runs = [];
+    const go = (list) => { for (const { bytes, at, cut } of list) runs.push({ at, cut, kind: bad(Buffer.from(bytes)) ? 'fail' : 'pass' }); };
+    go(neighbors(bytes));
+    go(others(bytes, runs));
+    const list = parts(bytes, runs);
+    const rng = require('../lib/rng').makeRng(1);
+    const together = Array.from({ length: 8 }, () => filled(bytes, list, rng)).every((b) => bad(Buffer.from(b)));
+    return matters({ hex: Buffer.from(bytes).toString('hex'), matters: { list, together } });
+  };
+  assert.strictEqual(told('%{abc}', (b) => b.length === 6 && b[0] === 37 && b[1] === 123 && b[5] === 125), '"%{" (bytes 0-1), "}" (byte 5) as it is; bytes 2-4 can be anything');
+  assert.strictEqual(told('abcd', (b) => b.length === 4), 'only its length: any 4 bytes do the same');
+  assert.strictEqual(told('ab', (b) => b.toString() === 'ab'), 'every byte: none of the 2 can be another');
+  assert.strictEqual(told('xAB', (b) => b.length === 3 && b[0] === 120 && (b[1] === 65 || b[2] === 66)), '"x" (byte 0) as it is; bytes 1-2 can be anything, though not all of them at once');
+  assert.strictEqual(told('!' + 'a'.repeat(99), (b) => b.length === 100 && b[0] === 33), '"!" (byte 0) as it is; bytes 1-99 can be anything');
+  assert.strictEqual(matters({ hex: '00' }), null);
+});
+
+test('code nothing got to is told by the door that shuts it', () => {
+  const { instrument, Table } = require('../lib/instrument');
+  const { shut } = require('../lib/reach');
+  const src = "exports.f = (s) => {\n  if (s === 'key') {\n    for (const c of s) if (c) g(c);\n  }\n  try { s.x(); } catch (e) { s = 1; }\n  return s || 2;\n};\nfunction g(c) { return c ? 1 : 0; }\n";
+  const table = new Table();
+  instrument(src, 'a.js', table);
+  const { starts } = table.files[0];
+  const by = (ran) => shut(src, starts, (i) => ran(src.slice(starts[i])));
+  const none = by(() => false);
+  assert.deepStrictEqual([none.called, none.functions, none.list.map((x) => x.text)], [0, 2, ['exports.f', 'g']]);
+  const some = by((rest) => rest.startsWith('{\n  if') || rest === '\n  try { s.x(); } catch' || rest.startsWith('\n  try'));
+  assert.strictEqual(some.called, 1);
+  assert.deepStrictEqual(some.list.map((x) => [x.line, x.kind, x.text]), [[2, 'branch', "if (s === 'key')"], [5, 'catch', 'catch (e)'], [6, 'value', 's || this'], [8, 'function', 'g']]);
+  assert.strictEqual(some.list[0].blocks, 4);
+  assert.deepStrictEqual(by(() => true).list, []);
 });
 
 test('which of the calls that failed was handled', () => {
