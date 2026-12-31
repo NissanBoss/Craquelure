@@ -19,6 +19,7 @@ const report = require('./lib/report');
 const changed = require('./lib/changed');
 const faults = require('./lib/faults');
 const files = require('./lib/files');
+const replies = require('./lib/replies');
 const { isProgram } = require('./lib/programs');
 
 if (!process.env.FUZZ_NO_RELAUNCH) {
@@ -358,6 +359,7 @@ const WATCHED = `const held = new Map();
 }
 process.on('exit', () => held.forEach((p) => console.log('it leaves a file open:', String(p))));
 `;
+const MADE = new RegExp(`${files.SHAPE.source}|${replies.SHAPE.source}`);
 const BUILTINS = ["import fs from 'node:fs';", "import { syncBuiltinESMExports as sync } from 'node:module';", ''].join('\n');
 const later = (body) => body.replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);');
 
@@ -400,7 +402,9 @@ function reproScript(f, body) {
   if (f.gadget) return head.join('\n') + body.replace(/^import \* as ns from (.*);$/m, 'const ns = await import($1);');
   if (f.fault) return head.join('\n') + broken(f.fault, body);
   if (f.cat === 'never') return head.join('\n') + ends(body);
-  if (files.SHAPE.test(f.mode)) body = body.replace('() => {}', '(e) => { if (e) throw e; }');
+  if (MADE.test(f.mode)) body = body.replace('() => {}', '(e) => { if (e) throw e; }');
+  const cut = f.cat === 'chunk' && /^cut at (\d+) of/.exec(f.msg);
+  if (cut) body = body.replace('const cut = 0;', body.includes('const answer = bytes;') ? `const cut = ${cut[1]};` : `const cut = answer.length - bytes.length + ${cut[1]};`);
   if (f.cat === 'handle') return head.join('\n') + BUILTINS + WATCHED + later(body);
   if (f.cat === 'env') return head.join('\n') + "process.env.FZSECRET = 'this-should-stay-in-the-environment';\n" + body;
   if (f.cat === 'leftover' && f.first) {
@@ -1100,7 +1104,7 @@ class Session {
   async nested(runner) {
     const t0 = Date.now();
     runner.nextNest = t0 + 2000;
-    const fits = (m) => !m.includes('|') || /\|(str|buf|u8|ab|feed|chunks)$/.test(m) || files.SHAPE.test(m);
+    const fits = (m) => !m.includes('|') || /\|(str|buf|u8|ab|feed|chunks)$/.test(m) || MADE.test(m);
     const pool = [...this.corpus.byMode].filter(([m]) => fits(m)).flatMap(([, list]) => list.filter((e) => !e.nested && e.ms <= 20 && e.bytes.length >= 16));
     if (!pool.length) { runner.nextNest = t0 + 10000; return; }
     const e = this.rng.pick(pool);
@@ -1403,7 +1407,7 @@ class Session {
     const auto = dict.fromSource(info.files, 1500);
     for (const t of info.tokens) auto.push(dict.toBytes(t));
     for (const [src] of info.regexes.slice(0, 400)) for (const t of regexgen.generate(src, this.rng, 2)) auto.push(dict.toBytes(t));
-    const texts = this.modes.filter((m) => !m.includes('|') || /\|(str|buf|u8|ab|multi)$/.test(m) || files.SHAPE.test(m));
+    const texts = this.modes.filter((m) => !m.includes('|') || /\|(str|buf|u8|ab|multi)$/.test(m) || MADE.test(m));
     const each = info.regexes.slice(0, 200).map(([src]) => regexgen.pumps(src, this.rng).slice(0, 6)).map((list) => ['!', '\n!', '', '\n\n'].flatMap((tail) => list.map(([head, unit]) => ({ head: Buffer.from(head), unit: Buffer.from(unit), tail: Buffer.from(tail) }))));
     for (let k = 0; this.rePumps.length < 600 && each.some((x) => x.length > k); k++) {
       for (const list of each) if (list[k]) for (const mode of texts) this.rePumps.push({ p: list[k], mode });
@@ -1419,7 +1423,7 @@ class Session {
     this.mut = new Mutator(this.rng, { user, auto }, Math.min(o.maxLen, Math.max(64, maxSeed * 2)));
 
     const resumed = loadDir(path.join(o.out, 'corpus'), this.modes);
-    const raw = o.auto ? this.modes.filter((m) => /\|(str|buf|u8|ab|feed|chunks)$/.test(m) || files.SHAPE.test(m)) : [];
+    const raw = o.auto ? this.modes.filter((m) => /\|(str|buf|u8|ab|feed|chunks)$/.test(m) || MADE.test(m)) : [];
     const extra = o.corpus.flatMap((d) => loadDir(path.resolve(d), this.modes, raw.length ? raw : this.modes.slice(0, 1)));
     this.starts = seeds;
     const initial = [...resumed, ...extra, ...seeds].filter((x) => !(this.aside || []).includes(x.mode) && (!o.only || this.modes.includes(x.mode)));

@@ -401,6 +401,65 @@ test('a function that takes the path of a file gets one with the input in it', {
   shown('nested-out', ['stack']);
 });
 
+test('a function that asks a server for something gets the input as its answer', { timeout: 300000 }, () => {
+  const client = pkg('client', `
+    const http = require('http'), https = require('https');
+    exports.each = (url, cb) => {
+      http.get(url, (res) => { res.on('data', (d) => cb(null, JSON.parse(d))); }).on('error', cb);
+    };
+    exports.whole = (url) => new Promise((ok, no) => {
+      http.get(url, (res) => {
+        let s = '';
+        res.on('data', (d) => { s += d; }).on('end', () => { try { ok(JSON.parse(s)); } catch (e) { no(e); } });
+      }).on('error', no);
+    });
+    exports.pages = (url) => new Promise((ok, no) => {
+      https.get(url, (res) => {
+        res.resume();
+        res.on('error', no);
+        let i = 0;
+        if (res.headers['x-count']) while (i !== Number(res.headers['x-count'])) i++;
+        ok(i);
+      }).on('error', no);
+    });
+    const merge = (a, b) => {
+      for (const k in b) {
+        if (b[k] && typeof b[k] === 'object') { if (!a[k]) a[k] = {}; merge(a[k], b[k]); } else a[k] = b[k];
+      }
+      return a;
+    };
+    exports.settings = async (name) => merge({}, await (await fetch('https://api.example.com/' + name)).json());`);
+  finds(['--auto', client], 'client-out', ['async', 'never', 'hang', 'pollution'], 90);
+  shown('client-out', ['async', 'never', 'hang', 'pollution']);
+});
+
+test('a client that checks what the server says is silent', { timeout: 100000 }, () => {
+  const dir = pkg('polite', `
+    const http = require('http');
+    exports.text = (url, cb) => {
+      if (!/^http:\\/\\/localhost(\\/|$)/.test(url)) return void setImmediate(cb, new Error('not ours'));
+      let over = false;
+      const end = (e, v) => { if (!over) { over = true; cb(e, v); } };
+      http.get(url, (res) => {
+        const parts = [];
+        res.on('data', (d) => parts.push(d)).on('error', end).on('end', () => {
+          if (res.statusCode !== 200) return end(new Error('status ' + res.statusCode));
+          let v;
+          try { v = JSON.parse(Buffer.concat(parts).toString()); } catch (e) { return end(e); }
+          end(null, v);
+        });
+      }).on('error', end);
+    };
+    exports.fetched = async (id) => {
+      const r = await fetch('https://api.example.com/' + encodeURIComponent(String(id)));
+      if (!r.ok) throw new Error('status ' + r.status);
+      return r.json();
+    };`);
+  assert.deepStrictEqual(fuzz(['--auto', dir, '--time', '15'], path.join(base, 'polite-out')), [], said);
+  assert.match(said, /text\|reply2/);
+  assert.match(said, /fetched\|reply/);
+});
+
 test('functions that read, cache, stat and copy the file they are given are silent', { timeout: 100000 }, () => {
   const dir = pkg('reader', `
     const fs = require('fs');
