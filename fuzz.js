@@ -21,10 +21,10 @@ const changed = require('./lib/changed');
 if (!process.env.FUZZ_NO_RELAUNCH) {
   const cp = require('child_process');
   const t0 = Date.now();
-  let lives = 0, crashes = 0, quitting = false, death = '';
+  let lives = 0, crashes = 0, quitting = false, death = '', running = null;
   const noise = /^\s*\d+: [0-9A-Fa-f]{8,16} |^<--- (Last few GCs|JS stacktrace) --->|^\[\d+:[0-9A-Fa-f]+\]\s+\d+ ms: |^----- Native stack trace -----|^\s*$/;
   const go = (argv = process.argv.slice(2)) => {
-    const child = cp.spawn(process.execPath, [...process.execArgv, __filename, ...argv], {
+    const child = running = cp.spawn(process.execPath, [...process.execArgv, __filename, ...argv], {
       stdio: ['inherit', 'inherit', 'pipe', 'ipc'],
       env: { ...process.env, FUZZ_NO_RELAUNCH: '1', FUZZ_LIVES: String(lives + crashes), FUZZ_DEATH: death, FUZZ_SPENT: String(Date.now() - t0) },
     });
@@ -75,7 +75,7 @@ if (!process.env.FUZZ_NO_RELAUNCH) {
       process.exit(sig ? 1 : code);
     });
   };
-  process.on('SIGINT', () => { quitting = true; });
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { quitting = true; if (running.connected) running.send('stop', () => {}); });
   go();
   return;
 }
@@ -142,8 +142,15 @@ function sameRecursion(a, b) {
   return !!(x && y && x[1] === y[1] && x[2].split(' < ').some((f) => y[2].split(' < ').includes(f)));
 }
 
+let halt = () => process.exit(130);
+if (process.channel) {
+  process.on('message', (m) => { if (m === 'stop') halt(); });
+  process.on('disconnect', () => { setTimeout(() => process.exit(130), 60000).unref(); halt(); });
+  process.channel.unref();
+}
+
 function leave(code) {
-  if (process.send) process.send({ code }, () => process.exit(code)); else process.exit(code);
+  if (process.connected) process.send({ code }, () => process.exit(code)); else process.exit(code);
 }
 
 function die(msg) { console.error(msg); process.exit(2); }
@@ -170,7 +177,12 @@ function parseArgs(argv) {
       case '--max-len': o.maxLen = Math.max(1, num(a, val()) | 0); break;
       case '--time': o.time = num(a, val()); break;
       case '--runs': o.runs = num(a, val()); break;
-      case '--until': o.until = val().split(','); break;
+      case '--until': {
+        o.until = val().split(',');
+        const odd = o.until.filter((c) => !ORDER.includes(c));
+        if (odd.length) die(`--until: there is no category ${odd.join(', ')}; these are: ${ORDER.join(', ')}`);
+        break;
+      }
       case '--corpus': o.corpus.push(val()); break;
       case '--dict': o.dict.push(val()); break;
       case '--no-cov': o.cov = false; break;
@@ -188,7 +200,7 @@ function parseArgs(argv) {
       case '--report': o.report = val(); break;
       case '--perf': o.perf = true; break;
       case '--seed': o.seed = num(a, val()) >>> 0; break;
-      case '--ignore': o.ignore.push(new RegExp(val())); break;
+      case '--ignore': { const re = val(); try { o.ignore.push(new RegExp(re)); } catch (e) { die(`--ignore: ${e.message}`); } break; }
       case '--min-throws': o.minThrows = true; break;
       case '--verbose': o.verbose = true; break;
       case '--repro': o.repro = val(); break;
@@ -1235,7 +1247,7 @@ class Session {
     const o = this.o;
     fs.mkdirSync(path.join(o.out, 'findings'), { recursive: true });
     const died = this.fatal();
-    if (process.send) process.send({ fuzzing: o.out });
+    if (process.connected) process.send({ fuzzing: o.out });
     const seeds = await this.seeds();
     const warm = [];
     for (const m of this.modes) { const s = seeds.find((x) => x.mode === m); if (s) warm.push(s); }
@@ -1305,9 +1317,12 @@ class Session {
     let interrupts = 0;
     process.on('SIGINT', () => {
       if (++interrupts > 1) process.exit(130);
-      this.stop = true;
-      this.say('stopping after the current inputs (Ctrl+C again to quit now)');
+      halt();
     });
+    halt = () => {
+      if (!this.stop) this.say('stopping after the current inputs (Ctrl+C again to quit now)');
+      this.stop = true;
+    };
 
     await Promise.all(this.runners.map((r) => this.loop(r)));
     clearInterval(tick);
@@ -1338,11 +1353,17 @@ class Session {
     if (n || this.changes || o.ci) console.log(`summary in ${report.write(o.out)}`);
   }
 
+  async open(file) {
+    if (this.o.auto) await this.startRunners(1, []);
+    const mode = modeFor(file, this.o, this.modes);
+    if (this.o.auto && !this.modes.includes(mode)) die(`there is no mode ${mode}; these are: ${this.modes.join(', ')}`);
+    if (!this.o.auto) await this.startRunners(1, (await this.seeds()).filter((s) => s.mode === mode).slice(0, 1));
+    return mode;
+  }
+
   async repro(file) {
     const bytes = readInput(file);
-    const mode = file.startsWith('hex:') ? (this.o.mode || this.modes[0]) : modeFor(file, this.o, this.modes);
-    const seeds = await this.seeds();
-    await this.startRunners(1, seeds.filter((s) => s.mode === mode).slice(0, 1));
+    const mode = await this.open(file);
     const r = await this.runners[0].run({ bytes, mode }, { detail: true, timeout: this.o.timeout * 5 });
     console.log(`mode      ${mode}\nlength    ${bytes.length}\noutcome   ${r.cat}${r.ms !== undefined ? `  (${r.ms.toFixed(1)} ms)` : ''}`);
     if (r.sig) console.log(`signature ${r.sig}`);
@@ -1354,9 +1375,7 @@ class Session {
 
   async shrink(file) {
     const bytes = readInput(file);
-    const mode = modeFor(file, this.o, this.modes);
-    const seeds = await this.seeds();
-    await this.startRunners(1, seeds.filter((s) => s.mode === mode).slice(0, 1));
+    const mode = await this.open(file);
     const runner = this.runners[0];
     const first = await runner.run({ bytes, mode }, { timeout: this.o.timeout * 2 });
     if (first.cat === 'ok') { console.log('input runs fine, nothing to keep while shrinking'); await this.closeRunners(); return 1; }
@@ -1426,7 +1445,7 @@ class Session {
     }
     if (f.category === 'leak') {
       const e = { bytes: inputs[0], mode: f.mode };
-      const per = await this.grown(runner, e, (n) => Array.from({ length: n }, () => this.mut.mutate(e, this.corpus).bytes), 8, 400);
+      const per = await this.grown(runner, e, (n) => Array(n).fill(e.bytes), 8, 400);
       return per ? `${per.toFixed(0)} bytes per call` : null;
     }
     if (f.category === 'gadget') {
@@ -1458,10 +1477,9 @@ class Session {
 
   async cmin() {
     const o = this.o;
+    await this.startRunners(o.jobs, (await this.seeds()).slice(0, 1));
     const all = [...loadDir(path.join(o.out, 'corpus'), this.modes), ...o.corpus.flatMap((d) => loadDir(path.resolve(d), this.modes))];
-    if (!all.length) { console.log('no corpus to minimize'); return 1; }
-    const seeds = await this.seeds();
-    await this.startRunners(o.jobs, seeds.slice(0, 1));
+    if (!all.length) { console.log('no corpus to minimize'); await this.closeRunners(); return 1; }
     const sets = new Array(all.length);
     let qi = 0;
     await Promise.all(this.runners.map(async (runner) => {

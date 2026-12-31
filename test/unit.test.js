@@ -900,3 +900,83 @@ test('the check of a repro lets it reach its own port and nothing else', () => {
     assert.strictEqual(out, '127.0.0.1,own,network blocked by the fuzzer');
   });
 });
+
+test('two versions that answer with another date, pattern, error, map or set do not agree', () => {
+  const { digest, difference } = require('../lib/alike');
+  const pairs = [[new Date(1), new Date(2)], [/a/, /b/], [new Error('a'), new Error('b')], [new Map([[1, 2]]), new Map([[1, 3]])], [new Set([1]), new Set([2])]];
+  for (const [a, b] of pairs) {
+    assert.ok(difference(a, b, 0), `${a} against ${b}`);
+    assert.strictEqual(difference(a, structuredClone(a), 0), null, String(a));
+    assert.notStrictEqual(digest(a), digest(b));
+  }
+  assert.strictEqual(difference(new Error('one reader says it so'), new Error('another so'), 0, true), null);
+  const shared = { x: 1 };
+  assert.strictEqual(digest([shared, shared]), digest([{ x: 1 }, { x: 1 }]));
+  shared.me = shared;
+  assert.match(digest(shared), /cycle/);
+});
+
+test('a file that may not be opened for writing says so the way open does', async () => {
+  const { spawnSync } = require('child_process');
+  const r = spawnSync(process.execPath, ['-e', `
+    const { K, install } = require('./lib/probe'); K.run.input = Buffer.from('x'); install(); require('./lib/detect').install(() => [process.cwd()]); K.armed = true;
+    const fs = require('fs');
+    const told = [];
+    try { fs.openSync('no.txt', 'w'); } catch (e) { told.push('sync ' + e.code); }
+    try { fs.open('no.txt', 'w', (e) => told.push('back ' + e.code)); fs.promises.open('no.txt', 'w').catch((e) => told.push('promise ' + e.code)); } catch (e) { told.push('threw'); }
+    setTimeout(() => { process.stdout.write(told.sort().join()); process.exit(); }, 50);`], { cwd: ROOT, encoding: 'utf8' });
+  assert.strictEqual(r.stdout, 'back EPERM,promise EPERM,sync EPERM', r.stderr);
+  assert.ok(!fs.existsSync(path.join(ROOT, 'no.txt')));
+});
+
+test('a dictionary keeps characters outside the basic plane', () => {
+  const { parseDict } = require('../lib/dict');
+  const read = (s) => Buffer.from(parseDict(s)[0]).toString('hex');
+  const smile = Buffer.from('\u{1f600}').toString('hex');
+  assert.strictEqual(read('"\u{1f600}"'), smile);
+  assert.strictEqual(read('"\\ud83d\\ude00"'), smile);
+  assert.strictEqual(read('"\\u{1f600}"'), smile);
+  assert.strictEqual(read('"a\\x00\\xff\\n\\"\\\\\\0"'), '6100ff0a225c00');
+});
+
+test('what cannot be put back is told once and then taken as it is', () => {
+  const snap = oracle.snapshot();
+  Object.defineProperty(globalThis, 'fzStuck', { value: 1 });
+  Object.defineProperty(Boolean.prototype, 'fzStuck', { value: 1 });
+  const seen = oracle.diff(snap);
+  assert.strictEqual(seen.length, 2);
+  oracle.restore(snap, seen);
+  assert.strictEqual(oracle.diff(snap).length, 2);
+  oracle.restore(snap, seen, true);
+  assert.deepStrictEqual(oracle.diff(snap), []);
+  Boolean.prototype.fzLoose = 1;
+  oracle.restore(snap, oracle.diff(snap), true);
+  assert.ok(!('fzLoose' in Boolean.prototype));
+});
+
+test('a frame is read from a folder with parentheses or spaces, and its path stays out of the report', () => {
+  const stack = ['Error: x', '    at inner (C:\\Users\\Ann Lee\\b (1)\\index.js:1:32)', '    at C:\\Users\\Ann Lee\\b (1)\\index.js:2:3', '    at Object.f [as g] (/home/ann lee/a (b)/i.js:3:1)', '    at async file:///C:/a%20(1)/x.mjs:4:1', '    at eval (eval at foo (/home/a/i.js:3:1), <anonymous>:1:1)', '    at f (node:fs:3:4)'].join('\n');
+  assert.deepStrictEqual(oracle.parseFrames(stack).map((f) => [f.fn, path.win32.basename(f.file), f.line]), [['inner', 'index.js', 1], ['', 'index.js', 2], ['f', 'i.js', 3], ['', 'x.mjs', 4]]);
+  assert.doesNotMatch(report.tidy(stack, []), /ann/i);
+  assert.match(report.tidy(stack, []), /at inner \(<\.\.\.>\/index\.js:1:32\)/);
+  assert.strictEqual(report.tidy(`cannot open ${path.join(os.homedir(), 'x', 'y.txt')}`, []), `cannot open ~${path.sep}x${path.sep}y.txt`);
+});
+
+test('an optional chain still stops short, and a spread is left alone', () => {
+  const body = 'const o = undefined, m = { b: /a/ }; return [o?.b.test("a"), o?.b().c.match(/a/), m?.b.test("a"), (m?.b).test("b")];';
+  const { plain, inst } = both(body);
+  assert.deepStrictEqual(inst, plain);
+  const spread = both('const r = ["b", "return a + b"]; return [Function("a", ...r)(1, 2), new Function("a", ...r)(3, 4)];');
+  assert.deepStrictEqual(spread.inst, spread.plain);
+});
+
+test('the scanner says what it could not read and goes on', { skip: process.platform === 'win32' && 'a link needs rights there' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fz-scan-'));
+  try {
+    fs.symlinkSync('nowhere.js', path.join(dir, 'dead.js'));
+    fs.writeFileSync(path.join(dir, 'ok.js'), 'exports.a = (x) => eval(x + 1);');
+    const r = await require('../lib/scan').run(dir);
+    assert.deepStrictEqual(r.hits.map((h) => h.kind), ['code']);
+    assert.match(r.skipped.join(), /dead\.js: ENOENT/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -1634,3 +1634,57 @@ test('the repro of a server is run against its own port', { timeout: 100000 }, (
   finds(['--auto', dir], 'ownport-out', ['path']);
   assert.deepStrictEqual(infos('ownport-out').find((x) => x.category === 'path').script, { shows: 'yes' });
 });
+
+test('--repro, --minimize and --cmin work on what --auto left', { timeout: 120000 }, () => {
+  const dir = pkg('deep', 'exports.parse = (s) => { const f = (n) => f(n + 1); return s.startsWith("((") ? f(1) : s.length; };');
+  const out = path.join(base, 'deep-out');
+  fuzz(['--auto', dir, '--time', '6'], out);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.FUZZ_NO_RELAUNCH;
+  const run1 = (...a) => { const r = spawnSync(process.execPath, [FUZZ, '--auto', dir, '-o', out, ...a], { env, encoding: 'utf8', timeout: 60000 }); return { code: r.status, text: r.stdout + r.stderr }; };
+  assert.match(run1('--repro', 'hex:28286161').text, /mode {6}parse\|str[^]*signature RangeError: Maximum call stack/);
+  assert.match(run1('--minimize', 'hex:28286161').text, /4 -> 2 bytes/);
+  assert.match(run1('--cmin').text, /\d+ inputs -> [1-9]/);
+  const odd = run1('--repro', 'hex:28', '--mode', 'nope');
+  assert.strictEqual(odd.code, 2);
+  assert.match(odd.text, /there is no mode nope; these are: parse\|str/);
+});
+
+test('an option that cannot be read is said so', { timeout: 30000 }, () => {
+  const bad = (...a) => { const r = spawnSync(process.execPath, [FUZZ, 'x.js', ...a], { env: { ...process.env, FUZZ_NO_RELAUNCH: '1' }, encoding: 'utf8' }); return [r.status, r.stderr.split('\n')[0].slice(0, 39)]; };
+  assert.deepStrictEqual(bad('--until', 'stack,stak'), [2, '--until: there is no category stak; the']);
+  assert.deepStrictEqual(bad('--ignore', '('), [2, '--ignore: Invalid regular expression: /']);
+});
+
+test('nothing goes on running when whoever started it is gone', { timeout: 60000, skip: process.platform === 'win32' && 'the system ends the children there' }, async () => {
+  const dir = pkg('orphan', 'exports.parse = (s) => s.length;');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.FUZZ_NO_RELAUNCH;
+  const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  for (const sig of ['SIGTERM', 'SIGKILL']) {
+    const out = path.join(base, `orphan-${sig}`);
+    const p = require('child_process').spawn(process.execPath, [FUZZ, '--auto', dir, '--time', '50', '-o', out], { env, stdio: 'ignore' });
+    const mine = () => spawnSync('ps', ['-Ao', 'pid,args'], { encoding: 'utf8' }).stdout.split('\n').filter((l) => l.includes(out));
+    for (let i = 0; i < 40 && !fs.existsSync(path.join(out, 'corpus')); i++) await wait(250);
+    assert.strictEqual(mine().length, 2, mine().join('\n'));
+    p.kill(sig);
+    for (let i = 0; i < 40 && mine().length; i++) await wait(250);
+    assert.deepStrictEqual(mine(), [], sig);
+  }
+});
+
+test('--recheck takes a cache that keeps one entry for each input as the end of a leak', { timeout: 120000 }, () => {
+  const src = (keep) => `const kept = ${keep ? '[]' : 'new Map()'}; exports.parse = (s) => { const v = { s, more: new Array(64).fill(s.length) }; ${keep ? 'kept.push(v)' : 'if (kept.size < 1e6) kept.set(s, v)'}; return s.length; };`;
+  const dir = pkg('cached', src(true));
+  const out = path.join(base, 'cached-out');
+  finds(['--auto', dir], 'cached-out', ['leak'], 60);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.FUZZ_NO_RELAUNCH;
+  const again = () => spawnSync(process.execPath, [FUZZ, '--auto', dir, '--recheck', out], { env, encoding: 'utf8', timeout: 60000 }).stdout;
+  assert.match(again(), /OPEN {2}leak/);
+  fs.writeFileSync(path.join(dir, 'index.js'), src(false));
+  assert.match(again(), /gone {2}leak/);
+});
