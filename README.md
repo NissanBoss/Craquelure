@@ -210,6 +210,39 @@ the package is loaded again as if it were on each one, and what does something
 different there gets a mode of its own, `open@darwin|args`. The repro sets the
 same platform before it imports the package.
 
+**What a call gives back.** Many packages export one function and keep the rest
+behind it: `create().parse(text)`, `(await open()).query(text)`,
+`select().from('a').where(text)`, or a function that returns the function that
+does the work. `--auto` makes that first call with nothing, with an empty
+object, with what the source and the tests say it takes and with a short text,
+and looks at what comes back: returned, promised or handed to a callback. Its
+functions become modes, named by the way to them, such as `create().parse|str`,
+and the `repro.mjs` takes the same way. An object that is exported ready made
+has the methods of its class tried too. These modes come on top of the usual
+ones and are tried last, so they take no place from them, and in a package that
+already has plenty only those that reach new code stay.
+
+**Files with the input in them.** A `loadConfig(path)` given random text only
+says that the file does not exist. When a parameter is a path that gets read,
+the input goes in the file instead: the worker writes it in a folder of its own
+inside the session's, with the extension the source looks for (`.json`,
+`.yaml`...), and passes the path. The mode is `loadConfig|file`, or
+`loadConfig|file.json` when the extension matters, and the `repro.mjs` writes
+the same file in a temporary folder and removes it at the end. The package can
+read that file, not write over it, and loading it as a module is refused.
+
+**The answer of a server.** A client is fuzzed from the wrong side if only its
+address changes: what comes from outside is what the server says. When a
+function connects to the address it is given, the connection is answered inside
+the worker, with a socket that goes nowhere, and the input is that answer:
+`get|reply` is the body and `get|reply.raw` the whole HTTP response, status line
+and headers included; `.tls` marks a client that only takes `https`. The first
+answers are an ordinary JSON, a body shorter than its `Content-Length`, broken
+chunks, gzip that is not, a redirect, a 304, a 401, and one for each header the
+code reads. An answer also comes cut in two, and if the client then returns
+something else it is a `chunk`. The `repro.mjs` starts a server on `127.0.0.1`
+that says those same bytes.
+
 **Servers it starts by itself.** Many packages are a server, not a function:
 they call `listen` when they load or in a `start()`. No port is opened, the
 server is kept, and the requests go straight to it.
@@ -359,6 +392,8 @@ change nobody ran is not an audited change.
 | `never`     | a promise that never settles, a callback that never comes or a request nobody answers, with nothing left running that could do it, while other inputs do end |
 | `fault`     | one file or program it asks for fails, and the error escapes the caller, the call never ends or the callback runs twice, or a save fails and the caller hears that it went well: weak |
 | `timing`    | the answer changes, never comes or comes twice when one file or program answers after the others: weak |
+| `cancel`    | the signal of an `AbortController` is not heeded: the call answers as if nobody had cancelled, never ends or lets the error escape, or it ends and leaves a listener on the signal: weak |
+| `handle`    | a file the call opened is still open when it has ended |
 | `random`    | a token or id that depends only on `Math.random` |
 | `iv`        | encrypts different inputs with the same IV |
 | `tmp`       | writes to a fixed name in the temp folder |
@@ -532,6 +567,29 @@ shuffles the events of a whole program with a patched Node, and
 [NodeRacer](https://users-cs.au.dk/~amoeller/papers/noderacer/paper.pdf) works out
 from a run which ones can swap; both start from a test that already makes the calls. Here
 the fuzzer makes them, with plain Node, and says which answer it was.
+
+**When the caller gives up.** A function that takes a `signal` promises that it
+can be cancelled, and hardly any test cancels it. When a parameter or an option
+of the function is a signal, inputs that end well are run again three ways: with
+a signal that was already aborted, with one aborted right after the call starts,
+and with one that nobody touches. The call has to end, once, and tell the
+caller. If it never does, the error escapes, or it does all the work and answers
+as if nothing had been said, it is a `cancel` finding. The third way looks at
+what is left: a listener still on the signal after the call is over keeps the
+request in memory for as long as the signal lives, and in a server that signal
+is often the one of the whole process. It has to grow three times in a row with
+the same signal to count, and only listeners put there by the package do: those
+of Node's own `fetch` or `fs` are not its business. Handing the signal on to
+Node is a good answer, and is silent.
+
+**Files left open.** A process may hold a limited number of files open, and one
+forgotten each time a document is malformed takes a server down in an afternoon.
+The worker notes each file a call opens and looks at which are still open when
+it has ended, with an error or without one. It is a `handle` finding if it
+happens three times in a row, the file is not part of what the call returned,
+and either other inputs do close it or the call ended in an error. The same is
+looked at when `fault` makes a file fail, which is where a `close` is most often
+missing: a `read` that fails between the two.
 
 **The script itself.** Repeating the input in a worker proves the bug, not the
 `repro.mjs` a maintainer will run. So at the end of a session each new
@@ -1208,6 +1266,23 @@ Tested in CI on Linux and Windows with Node 22, 24 and 26, and on macOS with Nod
   if there was a bug there, it gets away. And it does not know which arguments
   an attacker controls: an `arg` in an option meant for the developer is
   nothing. The reader decides that.
+- **What a call gives back is followed for three calls.** And with few arguments:
+  an object that needs a live connection or a particular configuration is not
+  made. Up to eight of these modes are kept on top of the usual ones, they get
+  the input as text, JSON or arguments and not as a file, a server's answer or a
+  signal, and they are not looked for on the branches of another system.
+- **Files and answers go to the first argument.** A function that wants the path
+  or the address somewhere else, needs other arguments to be right as well or
+  takes a callback in the middle gets neither. Nor do streams the function
+  returns, and with `--deps` your calls are made as you wrote them. The server
+  speaks once per connection and does not listen: a protocol where each side
+  waits for the other (a database, HTTP/2, a WebSocket after its handshake) needs
+  a target.
+- **Cancelling is tried on functions that name it.** The signal has to be a
+  parameter or an option called `signal` or `abortSignal` of an exported
+  function; methods of a class, and functions that take another function and
+  cannot do without it, are not tried. It is aborted before the call or right
+  after it, not at each point in between.
 - **Entries nobody names.** Files that neither the main entry nor `exports`
   reach are counted at the start, not tried. Declarations are read for the main
   entry only, and subpaths compete for a limited number of modes; `--mode` gives
