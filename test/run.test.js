@@ -336,6 +336,18 @@ test('work that Node does not show is waited for: something packed, a key derive
   }
 });
 
+test('an error that comes after the input that caused it is not put on the one that follows', { timeout: 100000 }, () => {
+  const dir = pkg('tardy-job', `
+    const { pbkdf2 } = require('crypto');
+    exports.parse = (text, done) => {
+      if (typeof done !== 'function') throw new TypeError('done must be a function');
+      if (!/^[#[{]/.test(text)) return done(null, text.length);
+      pbkdf2('some text', 'salt', 1200000, 32, 'sha256', () => done(null, { a: 1 }[text[1]].size));
+    };`);
+  finds(['--auto', dir], 'tardy-job-out', ['async'], 60);
+  for (const f of read('tardy-job-out')) assert.ok(f.category === 'async' && f.reproduces !== 'no', `${f.id}\n${said}`);
+});
+
 test('a repro of a parser that goes as deep as its input overflows the stack too', { timeout: 100000 }, () => {
   const dir = pkg('steps', `
     const into = (s, i) => (s[i] === '[' ? into(s, i + 1) : i);
