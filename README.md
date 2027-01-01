@@ -629,7 +629,9 @@ looks for a single input that, repeated, keeps leaving it. If there is none, it
 is not a `leak`: a cache keeps a copy of each distinct input and stops growing
 once it has seen them all. With toy packages, a bounded cache was reported as a
 `leak` in 3 of 3 seeds before this check and in 0 of 3 after it; a real leak is
-still found in 3 of 3.
+still found in 3 of 3. That input is then measured a second time in the same
+worker, already warm: the HTTP client of Node 22 keeps memory for its first two
+thousand calls or so and then stops, and a correct client was blamed for it.
 
 **What gets no outside input.** A hang, a cost or an allocation in an encoder
 (`encode`, `stringify`, `pack`...) or in a debugging aid (`comment`, `inspect`,

@@ -1099,7 +1099,7 @@ class Session {
       let one = null, again = 0;
       for (const b of pool.length > 1 ? [e.bytes, ...Array.from({ length: 8 }, () => this.rng.pick(pool))] : pool) {
         await runner.restart();
-        again = await this.grown(runner, e, cycle([b]), 8, 400);
+        again = await this.keeps(runner, e, b);
         if (again) { one = b; break; }
       }
       if (!one) return;
@@ -1250,6 +1250,11 @@ class Session {
     const steps = r.marks.slice(1).map((x, i) => (x - r.marks[i]) / n).slice(2);
     const least = Math.min(...steps), usual = steps.slice().sort((a, b) => a - b)[steps.length >> 1];
     return least > 48 && least > usual * 0.4 ? least : 0;
+  }
+
+  async keeps(runner, e, bytes) {
+    const same = (n) => Array(n).fill(bytes);
+    return await this.grown(runner, e, same, 8, 400) && this.grown(runner, e, same, 8, 400);
   }
 
   async superlinear(p, mode, g, runner) {
@@ -1601,7 +1606,7 @@ class Session {
     }
     if (f.category === 'leak') {
       const e = { bytes: inputs[0], mode: f.mode };
-      const per = await this.grown(runner, e, (n) => Array(n).fill(e.bytes), 8, 400);
+      const per = await this.keeps(runner, e, e.bytes);
       return per ? `${per.toFixed(0)} bytes per call` : null;
     }
     if (f.category === 'gadget') {
